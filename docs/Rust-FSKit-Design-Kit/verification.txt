@@ -1,0 +1,16 @@
+Linux x86_64 3.12.16 SQLite 3.55.0
+C11 header syntax check: PASS (declarations only)
+test_exit_after_commit (__main__.Model.test_exit_after_commit) ... ok
+test_exit_before_commit (__main__.Model.test_exit_before_commit) ... ok
+test_extents (__main__.Model.test_extents) ... ok
+test_failed_replace (__main__.Model.test_failed_replace) ... ok
+test_invalid (__main__.Model.test_invalid) ... ok
+test_normalization_rollback (__main__.Model.test_normalization_rollback) ... ok
+test_op_tracking (__main__.Model.test_op_tracking) ... ok
+test_open_replace (__main__.Model.test_open_replace) ... ok
+test_route (__main__.Model.test_route) ... ok
+
+----------------------------------------------------------------------
+Ran 9 tests in 0.040s
+
+OK

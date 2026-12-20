@@ -1,0 +1,13 @@
+[workspace]
+resolver = "3"
+members = ["crates/fs-core", "crates/backend-reference", "crates/fs-ffi"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.89"
+
+[workspace.dependencies]
+fs-core = { path = "crates/fs-core" }
+backend-reference = { path = "crates/backend-reference" }
+rustix = { version = "1.1", features = ["fs", "process"] }
+tempfile = "3"

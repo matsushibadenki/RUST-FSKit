@@ -1,0 +1,97 @@
+// Drive the actual low-level callbacks through libfuse without a kernel mount.
+#define main rustfs_main
+#include "../crates/adapter-fuse3/main.c"
+#undef main
+#include <stddef.h>
+#include <linux/fuse.h>
+#include <assert.h>
+
+static struct {
+    struct fuse_out_header header;
+    unsigned char data[4096];
+} response;
+static size_t replies;
+
+static ssize_t collect(int fd, struct iovec *iov, int count, void *userdata) {
+    (void)fd; (void)userdata;
+    size_t pos = 0;
+    assert(!replies++);
+    for (int i=0; i<count; i++) {
+        assert(iov[i].iov_len <= sizeof(response)-pos);
+        if (iov[i].iov_len) memcpy((char *)&response+pos,iov[i].iov_base,iov[i].iov_len);
+        pos += iov[i].iov_len;
+    }
+    return pos;
+}
+static ssize_t unused_read(int fd, void *buf, size_t n, void *userdata) {
+    (void)fd; (void)buf; (void)n; (void)userdata;
+    abort();
+}
+
+static void send_request(struct fuse_session *se, int opcode, uint64_t id,
+                         const void *data, size_t size, int error) {
+    static uint64_t seq = 0;
+    struct {
+        struct fuse_in_header header;
+        unsigned char payload[512];
+    } msg = {.header = {.opcode=opcode, .nodeid=id, .unique=++seq, .uid=geteuid(), .gid=getegid(), .pid=getpid()}};
+    assert(size <= sizeof msg.payload);
+    msg.header.len = sizeof msg.header+size;
+    memcpy(msg.payload,data,size);
+    struct fuse_buf buf = {.size=msg.header.len, .mem=&msg};
+    replies=0;
+    memset(&response,0,sizeof response);
+    fuse_session_process_buf(se,&buf);
+    assert(replies==1 && response.header.unique==seq && response.header.error==-error);
+}
+
+int main(void) {
+    struct volume v = {0};
+    struct inode root = {.key={1,1}};
+    v.nodes[1] = &root;
+    int fd = open("target/demo",O_RDONLY|O_DIRECTORY);
+    assert(!fs_open_reference_v1(fd,1,&v.core,&v.request));
+    close(fd);
+    char *argsv[] = {"test",NULL};
+    struct fuse_args args = FUSE_ARGS_INIT(1,argsv);
+    struct fuse_session *se = fuse_session_new(&args,&ops,sizeof ops,&v);
+    assert(se);
+    const struct fuse_custom_io io = {.writev=collect,.read=unused_read};
+    assert(!fuse_session_custom_io(se,&io,open("/dev/null",O_RDWR)));
+    struct fuse_init_in init = {.major=7,.minor=31};
+    send_request(se,FUSE_INIT,0,&init,sizeof init,0);
+    send_request(se,FUSE_LOOKUP,1,"missing",8,ENOENT);
+    send_request(se,FUSE_LOOKUP,1,"hello.txt",10,0);
+    struct fuse_entry_out entry;
+    memcpy(&entry,response.data,sizeof entry);
+    assert(entry.nodeid==2 && entry.attr.size==23);
+    struct fuse_open_in op = {.flags=O_WRONLY};
+    send_request(se,FUSE_OPEN,2,&op,sizeof op,EROFS);
+    op.flags=O_RDONLY;
+    send_request(se,FUSE_OPEN,2,&op,sizeof op,0);
+    struct fuse_open_out out;
+    memcpy(&out,response.data,sizeof out);
+    struct fuse_read_in rd = {.fh=out.fh, .offset=6, .size=100};
+    send_request(se,FUSE_READ,2,&rd,sizeof rd,0);
+    assert(response.header.len==sizeof response.header+17 && !memcmp(response.data,"from Rust-FSKit!\n",17));
+    struct fuse_release_in rel = {.fh=out.fh};
+    send_request(se,FUSE_RELEASE,2,&rel,sizeof rel,0);
+    send_request(se,FUSE_OPENDIR,1,&op,sizeof op,0);
+    memcpy(&out,response.data,sizeof out);
+    rd = (struct fuse_read_in){.fh=out.fh,.offset=2,.size=128};
+    send_request(se,FUSE_READDIR,1,&rd,sizeof rd,0);
+    struct fuse_dirent dir;
+    memcpy(&dir,response.data,sizeof dir);
+    assert(dir.ino==2 && dir.namelen==9 && !memcmp(response.data+FUSE_NAME_OFFSET,"hello.txt",9));
+    rd.offset=dir.off;
+    send_request(se,FUSE_READDIR,1,&rd,sizeof rd,0);
+    assert(response.header.len==sizeof response.header);
+    rel.fh=out.fh;
+    send_request(se,FUSE_RELEASEDIR,1,&rel,sizeof rel,0);
+    drop(&v,2,1);
+    fuse_session_destroy(se);
+    fuse_opt_free_args(&args);
+    uint64_t seq;
+    assert(!fs_barrier_v1(v.core,next(&v),&seq) && !fs_close_v1(&v.core));
+    puts("libfuse3 protocol OK");
+}

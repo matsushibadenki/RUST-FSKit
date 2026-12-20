@@ -1,0 +1,9 @@
+[package]
+name = "fs-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+unicode-normalization = "0.1"
+getrandom = "0.4"
