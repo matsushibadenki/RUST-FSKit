@@ -94,6 +94,7 @@ dependencies = [
 name = "fs-ffi"
 version = "0.1.0"
 dependencies = [
+ "backend-fat16",
  "backend-reference",
  "fs-core",
  "tempfile",

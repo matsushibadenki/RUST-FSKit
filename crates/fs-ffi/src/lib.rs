@@ -3,6 +3,7 @@
 //! non-overlapping buffers of the declared lengths and a live session until
 //! close. Close is exclusive. Calls may overlap otherwise. No pointer escapes.
 #![allow(clippy::missing_safety_doc)]
+mod offload;
 use backend_reference::Reference;
 use fs_core::{Entry, Error, Kind, MAX_IO, Node, PAGE, Result, Session, Stat};
 use std::{

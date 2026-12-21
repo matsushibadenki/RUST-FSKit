@@ -47,13 +47,53 @@ impl From<offload::Error> for Error {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub struct File {
     /// Stable within this immutable image. The ID is derived from the root slot.
     pub node: Node,
     pub size: u64,
     /// The original 11-byte short name field. No code-page decoding is applied.
     pub short_name: [u8; 11],
+    runs: Vec<FileRun>,
+}
+
+#[derive(Debug)]
+struct FileRun {
+    logical_start: u64,
+    physical_start: u64,
+    length: u64,
+}
+
+impl File {
+    /// Read regular file data, including a partial final cluster. The source
+    /// must be the same immutable resource used when parsing the image.
+    pub fn read(
+        &self,
+        offset: u64,
+        buffer: &mut [u8],
+        mut read_at: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
+    ) -> io::Result<usize> {
+        let length = self.size.saturating_sub(offset).min(buffer.len() as u64);
+        if length == 0 {
+            return Ok(0);
+        }
+        let end = offset + length;
+        let mut cursor = offset;
+        let first = self
+            .runs
+            .partition_point(|run| run.logical_start + run.length <= offset);
+        for run in &self.runs[first..] {
+            let count = (run.logical_start + run.length).min(end) - cursor;
+            let start = (cursor - offset) as usize;
+            let physical = run.physical_start + (cursor - run.logical_start);
+            read_at(physical, &mut buffer[start..start + count as usize])?;
+            cursor += count;
+            if cursor == end {
+                return Ok(length as usize);
+            }
+        }
+        Err(io::ErrorKind::UnexpectedEof.into())
+    }
 }
 
 #[derive(Debug)]
@@ -132,12 +172,15 @@ impl Geometry {
         })
     }
 
-    fn read_fat(&self, source: &mut (impl Read + Seek)) -> Result<Vec<u16>, Error> {
+    fn read_fat(
+        &self,
+        read_at: &mut impl FnMut(u64, &mut [u8]) -> io::Result<()>,
+    ) -> Result<Vec<u16>, Error> {
         let mut bytes = vec![0; self.fat_entries * 2];
-        read_at(source, self.fat_start, &mut bytes)?;
+        read_at(self.fat_start, &mut bytes)?;
         if self.fat_copies == 2 {
             let mut mirror = vec![0; bytes.len()];
-            read_at(source, self.fat_start + self.fat_size, &mut mirror)?;
+            read_at(self.fat_start + self.fat_size, &mut mirror)?;
             if bytes != mirror {
                 return Err(Error::FatCopiesDiffer);
             }
@@ -162,6 +205,26 @@ pub fn parse(
     physical_block_size: u64,
 ) -> Result<Image, Error> {
     let source_size = source.seek(SeekFrom::End(0))?;
+    parse_at(
+        source_size,
+        medium,
+        block_size,
+        physical_block_size,
+        |offset, bytes| {
+            source.seek(SeekFrom::Start(offset))?;
+            source.read_exact(bytes)
+        },
+    )
+}
+
+/// The block resource supplies its verified capacity and positional reads.
+pub fn parse_at(
+    source_size: u64,
+    medium: MediumId,
+    block_size: u64,
+    physical_block_size: u64,
+    mut read_at: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
+) -> Result<Image, Error> {
     let alignment = block_size.max(physical_block_size);
     if !block_size.is_power_of_two()
         || !physical_block_size.is_power_of_two()
@@ -172,11 +235,11 @@ pub fn parse(
         return Err(Error::InvalidGeometry);
     }
     let mut boot = [0; 512];
-    read_at(source, 0, &mut boot)?;
+    read_at(0, &mut boot)?;
     let geometry = Geometry::from_boot(&boot, source_size)?;
-    let fat = geometry.read_fat(source)?;
+    let fat = geometry.read_fat(&mut read_at)?;
     let mut root = vec![0; geometry.root_size];
-    read_at(source, geometry.root_start, &mut root)?;
+    read_at(geometry.root_start, &mut root)?;
 
     let reserved_end = geometry.data_start.next_multiple_of(alignment);
     let mut allocations = vec![Allocation {
@@ -223,6 +286,23 @@ pub fn parse(
         if !names.insert(short_name) {
             return Err(Error::InvalidDirectory);
         }
+        let clusters = size.div_ceil(geometry.cluster_size);
+        let chain = claim_chain(&fat, &mut claimed, cluster, clusters)?;
+        let mut logical_start = 0;
+        let runs: Vec<_> = chain
+            .into_iter()
+            .map(|run| {
+                let length = u64::from(run.end - run.start) * geometry.cluster_size;
+                let mapped = FileRun {
+                    logical_start,
+                    physical_start: geometry.data_start
+                        + u64::from(run.start - FIRST_CLUSTER) * geometry.cluster_size,
+                    length,
+                };
+                logical_start += length;
+                mapped
+            })
+            .collect();
         let file = File {
             node: Node {
                 id: slot as u64 + 2,
@@ -230,11 +310,22 @@ pub fn parse(
             },
             size,
             short_name,
+            runs,
         };
-        let clusters = size.div_ceil(geometry.cluster_size);
-        let runs = claim_chain(&fat, &mut claimed, cluster, clusters)?;
-        if size.is_multiple_of(geometry.cluster_size) {
-            add_allocations(&mut allocations, &geometry, file.node, &runs, alignment)?;
+        if size == logical_start
+            && file.runs.iter().all(|run| {
+                run.physical_start.is_multiple_of(alignment) && run.length.is_multiple_of(alignment)
+            })
+        {
+            for run in &file.runs {
+                allocations.push(Allocation {
+                    physical: ByteRange::new(run.physical_start, run.length)?,
+                    kind: AllocationKind::Exclusive {
+                        file: file.node,
+                        logical_start: run.logical_start,
+                    },
+                });
+            }
         }
         files.push(file);
     }
@@ -289,45 +380,10 @@ fn claim_chain(
     Ok(runs)
 }
 
-fn add_allocations(
-    allocations: &mut Vec<Allocation>,
-    geometry: &Geometry,
-    file: Node,
-    runs: &[Range<u16>],
-    alignment: u64,
-) -> Result<(), Error> {
-    let start = allocations.len();
-    let mut logical_start = 0;
-    for run in runs {
-        let physical_start =
-            geometry.data_start + u64::from(run.start - FIRST_CLUSTER) * geometry.cluster_size;
-        let length = u64::from(run.end - run.start) * geometry.cluster_size;
-        if !physical_start.is_multiple_of(alignment) || !length.is_multiple_of(alignment) {
-            // A single unaligned run makes the whole file use normal I/O.
-            allocations.truncate(start);
-            break;
-        }
-        allocations.push(Allocation {
-            physical: ByteRange::new(physical_start, length)?,
-            kind: AllocationKind::Exclusive {
-                file,
-                logical_start,
-            },
-        });
-        logical_start += length;
-    }
-    Ok(())
-}
-
 fn word(bytes: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap())
 }
 
 fn dword(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
-}
-
-fn read_at(source: &mut (impl Read + Seek), offset: u64, bytes: &mut [u8]) -> io::Result<()> {
-    source.seek(SeekFrom::Start(offset))?;
-    source.read_exact(bytes)
 }

@@ -12,6 +12,7 @@ crate-type = ["staticlib","rlib"]
 mount-crash-injection = ["backend-reference/mount-crash-injection"]
 
 [dependencies]
+backend-fat16 = { path = "../backend-fat16" }
 fs-core.workspace = true
 backend-reference.workspace = true
 

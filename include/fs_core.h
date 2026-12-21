@@ -2,11 +2,12 @@
  * ABI 1.5. Writable open is an explicit opt-in (read_only == 0).
  * Pointers are borrowed for one call, not retained. Zero means success.
  * Status is portable; convert to the target platform's errno in its adapter.
- * On failure scalar/record outputs are zero. Discard buffer contents. No callbacks.
+ * On failure scalar/record outputs are zero. Discard buffer contents.
  */
 #ifndef FS_CORE_H
 #define FS_CORE_H
 #include <stdint.h>
+#include <stddef.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -140,6 +141,40 @@ int32_t fs_list_v2(fs_session *, fs_request, fs_node parent, uint64_t cookie,
  * sessions permit the original child to disappear. retain=1 pins every entry. */
 int32_t fs_list_linux_v2(fs_session *, fs_request, fs_node parent, uint64_t after,
     uint32_t retain, fs_entry_v2 *dst, uint32_t cap, uint32_t *count);
+
+/* Separate FSKit offload interface. Serialize all calls for a handle.
+ * Callbacks are synchronous, never retained, and must not reenter the handle.
+ * Keep the same exclusive, immutable medium through final quiescence.
+ * kernel_read requires independently confirmed OS media exclusivity and
+ * acceptance. A read callback returns zero only after filling the full range. */
+typedef struct fs_offload_session fs_offload_session;
+typedef struct { uint64_t byte_len, block_size, physical_block_size; } fs_block_geometry;
+typedef struct {
+    fs_node node;
+    uint64_t size;
+    uint32_t kernel_read;
+    uint8_t short_name[11];
+} fs_block_file;
+typedef struct { uint64_t next_offset, remaining; } fs_map_progress;
+typedef int32_t (*fs_block_read)(void *, uint64_t offset, uint8_t *dst, size_t len);
+/* Return 0 if rejected, 1 if accepted with room, 2 if accepted into the last slot. */
+typedef uint32_t (*fs_pack_extent)(void *, uint64_t logical, uint64_t physical, uint32_t len);
+int32_t fs_offload_open_v1(fs_block_geometry, const uint8_t medium[16],
+    uint64_t session_hi, uint64_t session_lo, uint32_t kernel_read,
+    fs_block_read, void *context, fs_offload_session **out, uint32_t *file_count);
+int32_t fs_offload_file_v1(fs_offload_session *, uint32_t index, fs_block_file *out);
+/* Normal reads are limited to 1 MiB per call and never extend beyond EOF. */
+int32_t fs_offload_read_v1(fs_offload_session *, fs_node, uint64_t offset,
+    uint8_t *dst, size_t len, fs_block_read, void *context, size_t *out);
+int32_t fs_offload_map_v1(fs_offload_session *, fs_node, uint64_t operation,
+    int64_t offset, uint64_t len, fs_pack_extent, void *context, fs_map_progress *out);
+/* Success yields 1 for released, 2 for duplicate, 3 for untracked. */
+int32_t fs_offload_complete_v1(fs_offload_session *, fs_node, uint64_t operation,
+    int64_t offset, uint64_t len, int32_t status, uint32_t *out);
+int32_t fs_offload_drain_v1(fs_offload_session *);
+/* Call only once the OS has stopped using this medium's cached mappings.
+ * Success clears the handle and returns the number of abandoned operations. */
+int32_t fs_offload_finish_v1(fs_offload_session **, uint64_t *out_abandoned);
 #ifdef __cplusplus
 }
 #endif

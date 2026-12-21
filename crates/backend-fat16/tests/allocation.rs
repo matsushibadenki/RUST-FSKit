@@ -107,7 +107,7 @@ fn fragmented_file_maps_exact_image_bytes_through_completion() {
             Ok(Route::KernelRead)
         );
     }
-    let file = files[0];
+    let file = &files[0];
     let request = MapRequest {
         key: key(file.node),
         access: MapAccess::Read,
