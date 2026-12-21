@@ -1,7 +1,7 @@
 use super::{Key, guard, output};
 use backend_fat16::{File, Image, parse_at};
 use fs_core::{
-    Error, Result,
+    Error,
     offload::{
         self, Completion, CompletionResult, CompletionStatus, MapAccess, MapRequest, MediumId,
         OperationKey, PackDecision, Session, SessionId,
