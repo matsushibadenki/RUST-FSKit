@@ -1,5 +1,5 @@
 FROM rust:1.100.0-bookworm
-RUN apt-get update && apt-get install -y --no-install-recommends libfuse3-dev pkg-config && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends libfuse3-dev fuse3 pkg-config python3 && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 COPY . .
 RUN cargo build --locked && cargo test --locked

@@ -1,4 +1,4 @@
-//! Read-only operations. A node is scoped to its session's persistent volume ID.
+//! Session, lookup references and read operations for a reference volume.
 #![forbid(unsafe_code)]
 
 pub mod routing;
@@ -28,6 +28,10 @@ pub enum Error {
     TooLarge,
     NotDir,
     IsDir,
+    Exists,
+    NotEmpty,
+    NoAttribute,
+    Range,
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -53,6 +57,7 @@ pub struct Stat {
     pub parent: u64,
     pub mtime_ns: i64,
     pub ctime_ns: i64,
+    pub atime_ns: i64,
 }
 #[derive(Debug)]
 pub struct Entry {
@@ -78,13 +83,17 @@ pub fn name_key(name: &[u8]) -> Result<Vec<u8>> {
     Ok(key.into_bytes())
 }
 
-/// A single immutable snapshot. Only OS-authorized owners enter this interface.
+/// A consistent view of a volume. The session serializes mutations with reads.
+/// Only OS-authorized callers enter this interface.
 pub trait Snapshot {
     fn volume_id(&self) -> [u8; 16];
     fn stat(&self, node: Node) -> Result<Stat>;
     fn lookup(&self, parent: Node, key: &[u8]) -> Result<Entry>;
     /// The cookie is the last packed child's ID. Zero starts a new scan.
     fn list(&self, parent: Node, cookie: u64, limit: usize) -> Result<Vec<Entry>>;
+    fn list_linux(&self, parent: Node, after: u64, limit: usize) -> Result<Vec<Entry>> {
+        self.list(parent, after, limit)
+    }
     fn read_exact(&self, node: Node, offset: u64, bytes: &mut [u8]) -> Result<()>;
     fn barrier(&self) -> Result<u64>;
 }
@@ -107,6 +116,15 @@ impl<S: Snapshot> Session<S> {
             lookups: HashMap::new(),
             synced: false,
         })
+    }
+    pub fn backend_mut(&mut self) -> &mut S {
+        &mut self.volume
+    }
+    pub fn invalidate_sync(&mut self) {
+        self.synced = false;
+    }
+    pub fn has_lookup(&self, node: Node) -> bool {
+        self.lookups.contains_key(&node)
     }
     pub fn validate(&self, identity: [u64; 2], request_id: u64) -> Result<()> {
         if self.identity != identity {
@@ -143,9 +161,13 @@ impl<S: Snapshot> Session<S> {
     pub fn lookup(&mut self, parent: Node, name: &[u8]) -> Result<Entry> {
         self.directory(parent, 0o100)?;
         let entry = self.volume.lookup(parent, &name_key(name)?)?;
-        let refs = self.lookups.entry(entry.stat.node).or_default();
-        *refs = refs.checked_add(1).ok_or(Error::TooLarge)?;
+        self.retain(entry.stat.node)?;
         Ok(entry)
+    }
+    pub fn retain(&mut self, node: Node) -> Result<()> {
+        let refs = self.lookups.entry(node).or_default();
+        *refs = refs.checked_add(1).ok_or(Error::TooLarge)?;
+        Ok(())
     }
     pub fn forget(&mut self, node: Node, count: u64) -> Result<()> {
         let refs = self.lookups.get_mut(&node).ok_or(Error::Stale)?;
@@ -174,6 +196,54 @@ impl<S: Snapshot> Session<S> {
         }
         Ok((version, self.volume.list(parent, cookie, limit)?))
     }
+    pub fn list_linux(
+        &mut self,
+        parent: Node,
+        after: u64,
+        limit: usize,
+        retain: bool,
+    ) -> Result<Vec<Entry>> {
+        self.directory(parent, 0o500)?;
+        if after > i64::MAX as u64 || !(1..=PAGE).contains(&limit) {
+            return Err(Error::Invalid);
+        }
+        let entries = self.volume.list_linux(parent, after, limit)?;
+        if retain {
+            self.retain_entries(&entries)?;
+        }
+        Ok(entries)
+    }
+
+    /// Acquire a lookup reference for every entry returned in the page.
+    /// The adapter returns references for entries it cannot deliver.
+    pub fn list_retained(
+        &mut self,
+        parent: Node,
+        cookie: u64,
+        verifier: u64,
+        limit: usize,
+    ) -> Result<(u64, Vec<Entry>)> {
+        let (version, entries) = self.list(parent, cookie, verifier, limit)?;
+        self.retain_entries(&entries)?;
+        Ok((version, entries))
+    }
+
+    fn retain_entries(&mut self, entries: &[Entry]) -> Result<()> {
+        // Account for the whole page before changing any counters.
+        let mut increments = HashMap::<Node, u64>::new();
+        for entry in entries {
+            *increments.entry(entry.stat.node).or_default() += 1;
+        }
+        for (node, count) in &increments {
+            let refs = self.lookups.get(node).copied().unwrap_or_default();
+            refs.checked_add(*count).ok_or(Error::TooLarge)?;
+        }
+        for (node, count) in increments {
+            *self.lookups.entry(node).or_default() += count;
+        }
+        Ok(())
+    }
+
     pub fn read(&self, node: Node, offset: u64, dst: &mut [u8]) -> Result<usize> {
         if dst.len() > MAX_IO || offset > (i64::MAX as u64) - dst.len() as u64 {
             return Err(Error::TooLarge);

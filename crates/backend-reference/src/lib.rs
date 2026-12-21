@@ -1,5 +1,10 @@
-//! Offline, owner-private reference volumes. Never run the DDL during open.
+//! Owner-private reference volumes with a versioned SQLite format.
 #![forbid(unsafe_code)]
+mod editor;
+mod xattr;
+pub use editor::{AttributeChanges, EditError, Editor, FileAccess, FileHandle, TimeUpdate};
+pub use xattr::{XATTR_LIMIT, XattrChange, XattrNamespace};
+
 use fs_core::{Entry, Error, Kind, Node, Result, Snapshot, Stat, name_key};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use rustix::fs::{self, Mode, OFlags};
@@ -14,6 +19,7 @@ use std::{
 
 const DATABASE: &str = "volume.sqlite";
 const CHUNK: u64 = 65536;
+const MIGRATE_V2: &str = include_str!("../../../reference/migrate_v2.sql");
 const SCHEMA: &str = include_str!("../../../reference/schema.sql");
 pub const SAMPLE: &[u8] = b"Hello from Rust-FSKit!\n";
 
@@ -42,8 +48,8 @@ pub fn create_demo(path: &Path) -> Result<()> {
         })?;
     // Resolve platform aliases such as /var through the newly opened directory.
     let dir = openat(fs::CWD, path, OFlags::DIRECTORY)?;
-    dir.try_lock().map_err(|_| Error::Busy)?;
-    let db_path = database_path(&dir)?;
+    let dir = VolumeLock::acquire(dir)?;
+    let db_path = database_path(&dir.0)?;
     let _file = fs::openat(
         &dir,
         DATABASE,
@@ -57,6 +63,7 @@ pub fn create_demo(path: &Path) -> Result<()> {
     ))?;
     sql(db.execute_batch("PRAGMA fullfsync=ON;"))?;
     sql(db.execute_batch(SCHEMA))?;
+    upgrade(&mut db)?;
     let tx = sql(db.transaction())?;
     sql(tx.execute(
         "INSERT INTO nodes(kind,mode,size) VALUES('file',384,?)",
@@ -78,7 +85,8 @@ pub fn create_demo(path: &Path) -> Result<()> {
 pub struct Reference {
     db: Connection,
     uuid: [u8; 16],
-    _lock: File,
+    version: i64,
+    _lock: VolumeLock,
 }
 
 fn openat(dir: impl AsFd, name: impl rustix::path::Arg, flags: OFlags) -> Result<File> {
@@ -114,81 +122,198 @@ fn database_path(dir: &File) -> Result<std::path::PathBuf> {
     }
 }
 
-impl Reference {
-    pub fn open(dir: impl AsFd) -> Result<Self> {
+struct VolumeLock(File);
+
+impl VolumeLock {
+    fn acquire(dir: File) -> Result<Self> {
+        dir.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => Error::Busy,
+            _ => Error::Io,
+        })?;
+        Ok(Self(dir))
+    }
+}
+
+impl AsFd for VolumeLock {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+impl Drop for VolumeLock {
+    fn drop(&mut self) {
+        // A concurrent child may briefly inherit the open description before
+        // exec closes CLOEXEC descriptors. Release the lock explicitly.
+        let _ = self.0.unlock();
+    }
+}
+
+struct Storage {
+    lock: VolumeLock,
+    file: File,
+    path: std::path::PathBuf,
+}
+
+impl Storage {
+    fn open(dir: impl AsFd) -> Result<Self> {
         let lock = openat(dir, ".", OFlags::DIRECTORY)?;
         let owner = rustix::process::geteuid().as_raw();
         let m = lock.metadata().map_err(|_| Error::Io)?;
         if m.uid() != owner || m.mode() & 0o077 != 0 {
             return Err(Error::Denied);
         }
-        lock.try_lock().map_err(|e| match e {
-            std::fs::TryLockError::WouldBlock => Error::Busy,
-            _ => Error::Io,
-        })?;
+        let lock = VolumeLock::acquire(lock)?;
         let file = openat(&lock, DATABASE, OFlags::empty())?;
         let meta = file.metadata().map_err(|_| Error::Io)?;
         if !meta.is_file() || meta.uid() != owner || meta.nlink() != 1 || meta.mode() & 0o022 != 0 {
             return Err(Error::Denied);
         }
+        let path = database_path(&lock.0)?;
+        let storage = Self { lock, file, path };
+        storage.verify_path()?;
+        Ok(storage)
+    }
+
+    fn verify_path(&self) -> Result<()> {
+        let expected = self.file.metadata().map_err(|_| Error::Io)?;
+        let actual = std::fs::symlink_metadata(&self.path).map_err(|_| Error::Io)?;
+        if (expected.dev(), expected.ino()) != (actual.dev(), actual.ino()) {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+
+    fn has_sidecar(&self, suffix: &str) -> Result<bool> {
+        let file = match openat(&self.lock, format!("{DATABASE}{suffix}"), OFlags::empty()) {
+            Err(Error::NoEntry) => return Ok(false),
+            Err(e) => return Err(e),
+            Ok(file) => file,
+        };
+        let meta = file.metadata().map_err(|_| Error::Io)?;
+        if !meta.is_file()
+            || meta.uid() != rustix::process::geteuid().as_raw()
+            || meta.nlink() != 1
+            || meta.mode() & 0o022 != 0
+        {
+            return Err(Error::Denied);
+        }
+        Ok(true)
+    }
+}
+
+impl Reference {
+    pub fn get_xattr(&self, node: Node, namespace: XattrNamespace, name: &[u8]) -> Result<Vec<u8>> {
+        xattr::get(&self.db, node, namespace, name, false)
+    }
+
+    pub fn list_xattrs(&self, node: Node, namespace: XattrNamespace) -> Result<Vec<u8>> {
+        xattr::list(&self.db, node, namespace, false)
+    }
+
+    pub fn space(&self) -> Result<fs::StatVfs> {
+        fs::fstatvfs(&self._lock).map_err(|_| Error::Io)
+    }
+
+    pub fn open(dir: impl AsFd) -> Result<Self> {
+        let storage = Storage::open(dir)?;
         // immutable ignores WAL. Never serve the older main file if recovery is needed.
         for suffix in ["-wal", "-journal", "-shm"] {
-            match openat(&lock, format!("{DATABASE}{suffix}"), OFlags::empty()) {
-                Err(Error::NoEntry) => (),
-                Err(e) => return Err(e),
-                Ok(_) => return Err(Error::Busy),
+            if storage.has_sidecar(suffix)? {
+                return Err(Error::Busy);
             }
         }
-        let path = database_path(&lock)?;
-        let check_path = || {
-            let m = std::fs::symlink_metadata(&path).map_err(|_| Error::Io)?;
-            if (meta.dev(), meta.ino()) != (m.dev(), m.ino()) {
-                return Err(Error::Denied);
-            }
-            Ok(())
-        };
-        check_path()?;
-        let mut uri = String::from("file:");
-        for &b in path.as_os_str().as_encoded_bytes() {
-            if b == b'/' || b.is_ascii_alphanumeric() {
-                uri.push(b as char);
-            } else {
-                uri.push_str(&format!("%{b:02x}"));
-            }
-        }
-        uri.push_str("?immutable=1");
-        let db = sql(Connection::open_with_flags(
-            uri,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_URI
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        ))?;
-        check_path()?;
-        sql(db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA cache_size=-8192;"))?;
-        let uuid = validate(&db)?;
+        let db = immutable_connection(&storage)?;
+        let (uuid, version) = validate(&db)?;
+        install_view(&db, version)?;
+        sql(db.execute_batch("PRAGMA query_only=ON;"))?;
         Ok(Self {
             db,
             uuid,
-            _lock: lock,
+            version,
+            _lock: storage.lock,
         })
     }
 }
 
-fn validate(db: &Connection) -> Result<[u8; 16]> {
+/// Identify the checkpointed format without creating or replaying sidecars.
+/// The volume ID is immutable after explicit initialization.
+pub fn probe(dir: impl AsFd) -> Result<[u8; 16]> {
+    let storage = Storage::open(dir)?;
+    let db = immutable_connection(&storage)?;
+    validate_schema(&db)?;
+    volume_uuid(&db)
+}
+
+fn immutable_connection(storage: &Storage) -> Result<Connection> {
+    let mut uri = String::from("file:");
+    for &b in storage.path.as_os_str().as_encoded_bytes() {
+        if b == b'/' || b.is_ascii_alphanumeric() {
+            uri.push(b as char);
+        } else {
+            uri.push_str(&format!("%{b:02x}"));
+        }
+    }
+    uri.push_str("?immutable=1");
+    let db = sql(Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    ))?;
+    storage.verify_path()?;
+    sql(db.execute_batch(
+        "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA cache_size=-8192;",
+    ))?;
+    Ok(db)
+}
+
+fn validate_schema(db: &Connection) -> Result<i64> {
     let version: i64 = sql(db.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
-    if version != 1 || rusqlite::version_number() < 3051003 {
+    if !matches!(version, 1 | 2) || rusqlite::version_number() < 3051003 {
         return Err(Error::Unsupported);
     }
     // Reject foreign schemas, including views masquerading as reference tables.
     let expected = sql(Connection::open_in_memory())?;
     sql(expected.execute_batch(SCHEMA))?;
+    if version == 2 {
+        sql(expected.execute_batch(MIGRATE_V2))?;
+    }
     let schema = |conn: &Connection| -> Result<Vec<String>> {
-        let mut s=sql(conn.prepare("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY name"))?;
+        let mut s=sql(conn.prepare("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*' ORDER BY name"))?;
         sql(sql(s.query_map([], |r| r.get(0)))?.collect())
     };
     if schema(db)? != schema(&expected)? {
         return Err(Error::Unsupported);
     }
+    Ok(version)
+}
+
+fn upgrade(db: &mut Connection) -> Result<()> {
+    let tx = sql(db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate))?;
+    sql(tx.execute_batch(MIGRATE_V2))?;
+    sql(tx.commit())
+}
+
+fn install_view(db: &Connection, version: i64) -> Result<()> {
+    // TEMP keeps legacy read-only volumes unchanged and lets readers use one query shape.
+    let query = if version == 1 {
+        "CREATE TEMP VIEW node_metadata AS SELECT nodes.*, mtime_ns AS atime_ns FROM main.nodes;"
+    } else {
+        "CREATE TEMP VIEW node_metadata AS SELECT * FROM main.nodes;"
+    };
+    sql(db.execute_batch(query))
+}
+
+fn volume_uuid(db: &Connection) -> Result<[u8; 16]> {
+    sql(
+        db.query_row("SELECT uuid FROM volume WHERE singleton=1", [], |r| {
+            r.get(0)
+        }),
+    )
+}
+
+fn validate(db: &Connection) -> Result<([u8; 16], i64)> {
+    let version = validate_schema(db)?;
     let integrity: String = sql(db.query_row("PRAGMA integrity_check", [], |r| r.get(0)))?;
     if integrity != "ok"
         || sql(db.prepare("PRAGMA foreign_key_check"))?
@@ -197,11 +322,7 @@ fn validate(db: &Connection) -> Result<[u8; 16]> {
     {
         return Err(Error::Io);
     }
-    let uuid: [u8; 16] = sql(
-        db.query_row("SELECT uuid FROM volume WHERE singleton=1", [], |r| {
-            r.get(0)
-        }),
-    )?;
+    let uuid = volume_uuid(db)?;
     // Every non-root has at most one incoming edge. UNION also terminates on corrupt graphs.
     let bad: bool = sql(db.query_row(
         "
@@ -229,12 +350,17 @@ fn validate(db: &Connection) -> Result<[u8; 16]> {
             return Err(Error::Io);
         }
     }
-    Ok(uuid)
+    Ok((uuid, version))
 }
 
-const SELECT: &str =
-    "SELECT n.id,gen,size,rev,mode,kind,coalesce(parent,1),mtime_ns,ctime_ns,display
-    FROM nodes n LEFT JOIN entries e ON n.id=e.child WHERE orphan=0 ";
+macro_rules! stat_select {
+    () => {
+        "SELECT n.id,gen,size,rev,mode,kind,CASE WHEN orphan=1 THEN 0 ELSE coalesce(parent,1) END,mtime_ns,ctime_ns,display,atime_ns
+        FROM temp.node_metadata n LEFT JOIN entries e ON n.id=e.child"
+    };
+}
+const STAT_SELECT: &str = stat_select!();
+const SELECT: &str = concat!(stat_select!(), " WHERE orphan=0 ");
 fn stat_row(r: &Row<'_>) -> rusqlite::Result<Stat> {
     Ok(Stat {
         node: Node {
@@ -252,6 +378,7 @@ fn stat_row(r: &Row<'_>) -> rusqlite::Result<Stat> {
         parent: r.get(6)?,
         mtime_ns: r.get(7)?,
         ctime_ns: r.get(8)?,
+        atime_ns: r.get(10)?,
     })
 }
 fn entry(r: &Row<'_>) -> rusqlite::Result<Entry> {
@@ -265,67 +392,133 @@ impl Snapshot for Reference {
         self.uuid
     }
     fn stat(&self, node: Node) -> Result<Stat> {
-        sql(sql(self
-            .db
-            .prepare_cached(&format!("{SELECT} AND n.id=? AND gen=?")))?
-        .query_row(params![node.id, node.generation], stat_row)
-        .optional())?
-        .ok_or(Error::Stale)
+        node_stat(&self.db, node, false)
     }
     fn lookup(&self, parent: Node, key: &[u8]) -> Result<Entry> {
-        sql(sql(self
-            .db
-            .prepare_cached(&format!("{SELECT} AND parent=? AND name_key=?")))?
-        .query_row(params![parent.id, key], entry)
-        .optional())?
-        .ok_or(Error::NoEntry)
+        lookup_entry(&self.db, parent, key)
     }
     fn list(&self, parent: Node, cookie: u64, limit: usize) -> Result<Vec<Entry>> {
-        let after: Vec<u8> = if cookie == 0 {
-            Vec::new()
-        } else {
-            sql(self
-                .db
-                .query_row(
-                    "SELECT name_key FROM entries WHERE parent=? AND child=?",
-                    params![parent.id, cookie],
-                    |r| r.get(0),
-                )
-                .optional())?
-            .ok_or(Error::Stale)?
-        };
-        let mut stmt = sql(self.db.prepare_cached(&format!(
-            "{SELECT} AND parent=? AND name_key>? ORDER BY name_key LIMIT ?"
-        )))?;
-        sql(sql(stmt.query_map(params![parent.id, after, limit], entry))?.collect())
+        list_entries(&self.db, parent, cookie, limit)
     }
+    fn list_linux(&self, parent: Node, after: u64, limit: usize) -> Result<Vec<Entry>> {
+        if self.version == 1 {
+            // Legacy read-only directories are immutable, so their name cursor is stable.
+            list_entries(&self.db, parent, after, limit)
+        } else {
+            list_by_id(&self.db, parent, after, limit)
+        }
+    }
+
     fn read_exact(&self, node: Node, offset: u64, bytes: &mut [u8]) -> Result<()> {
-        let end = offset
-            .checked_add(bytes.len() as u64)
-            .ok_or(Error::TooLarge)?;
-        if end == offset {
-            return Ok(());
-        }
-        bytes.fill(0);
-        let mut stmt = sql(self
-            .db
-            .prepare_cached("SELECT idx,data FROM chunks WHERE node=? AND idx BETWEEN ? AND ?"))?;
-        let mut rows = sql(stmt.query(params![node.id, offset / CHUNK, (end - 1) / CHUNK]))?;
-        while let Some(r) = sql(rows.next())? {
-            let base = sql(r.get::<_, u64>(0))? * CHUNK;
-            let data = sql(r.get_ref(1))?.as_blob().map_err(|_| Error::Io)?;
-            let start = offset.max(base);
-            let stop = end.min(base + data.len() as u64);
-            if start < stop {
-                bytes[(start - offset) as usize..(stop - offset) as usize]
-                    .copy_from_slice(&data[(start - base) as usize..(stop - base) as usize]);
-            }
-        }
-        Ok(())
+        read_chunks(&self.db, node, offset, bytes)
     }
     fn barrier(&self) -> Result<u64> {
         sql(self
             .db
             .query_row("SELECT committed_seq FROM volume", [], |r| r.get(0)))
+    }
+}
+fn lookup_entry(db: &Connection, parent: Node, key: &[u8]) -> Result<Entry> {
+    sql(
+        sql(db.prepare_cached(&format!("{SELECT} AND parent=? AND name_key=?")))?
+            .query_row(params![parent.id, key], entry)
+            .optional(),
+    )?
+    .ok_or(Error::NoEntry)
+}
+fn list_entries(db: &Connection, parent: Node, cookie: u64, limit: usize) -> Result<Vec<Entry>> {
+    let after: Vec<u8> = if cookie == 0 {
+        Vec::new()
+    } else {
+        sql(db
+            .query_row(
+                "SELECT name_key FROM entries WHERE parent=? AND child=?",
+                params![parent.id, cookie],
+                |r| r.get(0),
+            )
+            .optional())?
+        .ok_or(Error::Stale)?
+    };
+    let mut stmt = sql(db.prepare_cached(&format!(
+        "{SELECT} AND parent=? AND name_key>? ORDER BY name_key LIMIT ?"
+    )))?;
+    sql(sql(stmt.query_map(params![parent.id, after, limit], entry))?.collect())
+}
+
+fn list_by_id(db: &Connection, parent: Node, after: u64, limit: usize) -> Result<Vec<Entry>> {
+    // Anchor on a monotonically allocated inode ID, even if that inode is deleted.
+    // The parent/child index drives the range scan. The view expands to a PK lookup.
+    let mut query = sql(db.prepare_cached(
+        "SELECT n.id,gen,size,rev,mode,kind,e.parent,mtime_ns,ctime_ns,display,atime_ns
+         FROM entries e INDEXED BY entries_parent_child
+         CROSS JOIN temp.node_metadata n ON n.id=e.child
+         WHERE e.parent=?1 AND e.child>?2 AND n.orphan=0 ORDER BY e.child LIMIT ?3",
+    ))?;
+    sql(sql(query.query_map(params![parent.id, after, limit], entry))?.collect())
+}
+
+fn read_chunks(db: &Connection, node: Node, offset: u64, bytes: &mut [u8]) -> Result<()> {
+    let end = offset
+        .checked_add(bytes.len() as u64)
+        .ok_or(Error::TooLarge)?;
+    if end == offset {
+        return Ok(());
+    }
+    bytes.fill(0);
+    let mut stmt =
+        sql(db.prepare_cached("SELECT idx,data FROM chunks WHERE node=? AND idx BETWEEN ? AND ?"))?;
+    let mut rows = sql(stmt.query(params![node.id, offset / CHUNK, (end - 1) / CHUNK]))?;
+    while let Some(r) = sql(rows.next())? {
+        let base = sql(r.get::<_, u64>(0))? * CHUNK;
+        let data = sql(r.get_ref(1))?.as_blob().map_err(|_| Error::Io)?;
+        let start = offset.max(base);
+        let stop = end.min(base + data.len() as u64);
+        if start < stop {
+            bytes[(start - offset) as usize..(stop - offset) as usize]
+                .copy_from_slice(&data[(start - base) as usize..(stop - base) as usize]);
+        }
+    }
+    Ok(())
+}
+
+fn node_stat(db: &Connection, node: Node, include_unlinked: bool) -> Result<Stat> {
+    if node.id == 0
+        || node.id > i64::MAX as u64
+        || node.generation == 0
+        || node.generation > i64::MAX as u64
+    {
+        return Err(Error::Stale);
+    }
+    let base = if include_unlinked {
+        STAT_SELECT
+    } else {
+        SELECT
+    };
+    let predicate = if include_unlinked { "WHERE" } else { "AND" };
+    let mut stmt = sql(db.prepare_cached(&format!("{base} {predicate} n.id=? AND gen=?")))?;
+    sql(stmt
+        .query_row(params![node.id, node.generation], stat_row)
+        .optional())?
+    .ok_or(Error::Stale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volume_lock_releases_while_a_duplicate_descriptor_is_alive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lock = VolumeLock::acquire(File::open(tmp.path()).unwrap()).unwrap();
+        // A child can temporarily inherit the open file description at spawn.
+        let duplicate = lock.0.try_clone().unwrap();
+        assert!(matches!(
+            VolumeLock::acquire(File::open(tmp.path()).unwrap()),
+            Err(Error::Busy)
+        ));
+        drop(lock);
+        let lock = VolumeLock::acquire(File::open(tmp.path()).unwrap()).unwrap();
+        assert!(duplicate.metadata().unwrap().is_dir());
+        drop(lock);
     }
 }

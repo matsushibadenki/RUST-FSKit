@@ -3,3 +3,4 @@
 "Mount Read-Only…" = "読み取り専用でマウント…";
 "File System Extensions…" = "ファイルシステム機能拡張…";
 "Quit RustFSKit" = "RustFSKitを終了";
+"Mount Read–Write (Experimental)…" = "読み書きでマウント（実験機能）…";

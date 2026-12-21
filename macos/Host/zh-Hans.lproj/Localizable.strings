@@ -3,3 +3,4 @@
 "Mount Read-Only…" = "以只读方式挂载…";
 "File System Extensions…" = "文件系统扩展…";
 "Quit RustFSKit" = "退出 RustFSKit";
+"Mount Read–Write (Experimental)…" = "以读写方式挂载（实验功能）…";

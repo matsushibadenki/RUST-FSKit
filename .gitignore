@@ -1,4 +1,21 @@
-.DS_Store
+# Rust and local build outputs
 /target/
-*.xcodeproj/
+
+# XcodeGen output and per-user Xcode state
+/macos/RustFSKit.xcodeproj/
+DerivedData/
+xcuserdata/
 *.xcuserstate
+
+# Local reference volumes and SQLite sidecars
+volume.sqlite
+volume.sqlite-wal
+volume.sqlite-shm
+volume.sqlite-journal
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# macOS Finder metadata
+.DS_Store

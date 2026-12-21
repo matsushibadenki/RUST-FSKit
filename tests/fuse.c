@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // Drive the actual low-level callbacks through libfuse without a kernel mount.
 #define main rustfs_main
 #include "../crates/adapter-fuse3/main.c"
@@ -11,6 +12,7 @@ static struct {
     unsigned char data[4096];
 } response;
 static size_t replies;
+static int reject_reply;
 
 static ssize_t collect(int fd, struct iovec *iov, int count, void *userdata) {
     (void)fd; (void)userdata;
@@ -21,6 +23,7 @@ static ssize_t collect(int fd, struct iovec *iov, int count, void *userdata) {
         if (iov[i].iov_len) memcpy((char *)&response+pos,iov[i].iov_base,iov[i].iov_len);
         pos += iov[i].iov_len;
     }
+    if (reject_reply) { errno=ENOENT; return -1; }
     return pos;
 }
 static ssize_t unused_read(int fd, void *buf, size_t n, void *userdata) {
@@ -58,7 +61,7 @@ int main(void) {
     assert(se);
     const struct fuse_custom_io io = {.writev=collect,.read=unused_read};
     assert(!fuse_session_custom_io(se,&io,open("/dev/null",O_RDWR)));
-    struct fuse_init_in init = {.major=7,.minor=31};
+    struct fuse_init_in init = {.major=7,.minor=31,.flags=FUSE_DO_READDIRPLUS};
     send_request(se,FUSE_INIT,0,&init,sizeof init,0);
     send_request(se,FUSE_LOOKUP,1,"missing",8,ENOENT);
     send_request(se,FUSE_LOOKUP,1,"hello.txt",10,0);
@@ -86,9 +89,26 @@ int main(void) {
     rd.offset=dir.off;
     send_request(se,FUSE_READDIR,1,&rd,sizeof rd,0);
     assert(response.header.len==sizeof response.header);
+    struct fuse_direntplus plus;
+    rd.offset=2;
+    rd.size=FUSE_NAME_OFFSET_DIRENTPLUS;
+    send_request(se,FUSE_READDIRPLUS,1,&rd,sizeof rd,0);
+    assert(response.header.len==sizeof response.header && (*slot(&v,2))->refs==1);
+    rd.size=512;
+    reject_reply=1;
+    send_request(se,FUSE_READDIRPLUS,1,&rd,sizeof rd,0);
+    assert((*slot(&v,2))->refs==1);
+    reject_reply=0;
+    send_request(se,FUSE_READDIRPLUS,1,&rd,sizeof rd,0);
+    memcpy(&plus,response.data,sizeof plus);
+    assert(plus.entry_out.nodeid==2 && plus.entry_out.attr.size==23 && plus.dirent.namelen==9);
+    assert(!memcmp(response.data+FUSE_NAME_OFFSET_DIRENTPLUS,"hello.txt",9) && (*slot(&v,2))->refs==2);
+    rd.offset=plus.dirent.off;
+    send_request(se,FUSE_READDIRPLUS,1,&rd,sizeof rd,0);
+    assert(response.header.len==sizeof response.header && (*slot(&v,2))->refs==2);
     rel.fh=out.fh;
     send_request(se,FUSE_RELEASEDIR,1,&rel,sizeof rel,0);
-    drop(&v,2,1);
+    drop(&v,2,2);
     fuse_session_destroy(se);
     fuse_opt_free_args(&args);
     uint64_t seq;

@@ -30,3 +30,8 @@ linux:
 
 linux-test:
 	docker build -f crates/adapter-fuse3/Dockerfile -t rust-fskit-check .
+
+# Runs only against temporary volumes inside the Linux VM.
+.PHONY: linux-mount-test
+linux-mount-test: linux-test
+	docker run --rm --network none --device=/dev/fuse --cap-add SYS_ADMIN rust-fskit-check runuser -u nobody -- python3 tests/mount_linux.py

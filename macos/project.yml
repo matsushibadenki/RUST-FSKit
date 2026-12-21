@@ -23,7 +23,7 @@ targets:
         CODE_SIGN_ENTITLEMENTS: Host/Host.entitlements
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_LSUIElement: YES
-        ENABLE_USER_SELECTED_FILES: readonly
+        ENABLE_USER_SELECTED_FILES: readwrite
     dependencies:
       - target: RustFSModule
         embed: true

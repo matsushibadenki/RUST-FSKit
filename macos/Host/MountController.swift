@@ -44,6 +44,7 @@ final class MountController: NSObject, NSApplicationDelegate, NSMenuDelegate {
       add("Eject", "eject", #selector(eject))
     } else {
       add("Mount Read-Only…", "externaldrive.badge.plus", #selector(selectVolume))
+      add("Mount Read–Write (Experimental)…", "pencil", #selector(selectWritableVolume))
     }
     add("File System Extensions…", "gearshape", #selector(settings))
     menu.addItem(.separator())
@@ -67,7 +68,10 @@ final class MountController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     } catch { NSAlert(error: error).runModal() }
   }
 
-  @objc private func selectVolume() {
+  @objc private func selectVolume() { select(writable: false) }
+  @objc private func selectWritableVolume() { select(writable: true) }
+
+  private func select(writable: Bool) {
     let panel = NSOpenPanel()
     panel.canChooseDirectories = true
     panel.canChooseFiles = false
@@ -89,7 +93,7 @@ final class MountController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
-        let resource = FSPathURLResource(url: url, writable: false)
+        let resource = FSPathURLResource(url: url, writable: writable)
         mounted = try await client.mountSingleVolume(
           resource: resource, bundleID: moduleID, options: [])
         reveal()

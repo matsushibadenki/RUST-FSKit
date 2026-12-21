@@ -9,12 +9,12 @@ _Static_assert(sizeof(fs_stat_v1) == 40, "stat layout");
 _Static_assert(sizeof(fs_entry_v1) == 328, "entry layout");
 
 int main(int argc, char **argv) {
-    assert(argc == 2 && fs_abi_version() == 0x10001);
+    assert(argc == 2 && fs_abi_version() == 0x10005);
     int fd = open(argv[1], O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     assert(fd >= 0);
     fs_session *s = NULL, *second = NULL;
     fs_request r, other;
-    assert(fs_open_reference_v1(fd, 0, &s, &r) == FS_READ_ONLY && s == NULL);
+
     assert(fs_open_reference_v1(fd, 1, &s, &r) == FS_OK && s && !r.request_id);
     assert(fs_open_reference_v1(fd, 1, &second, &other) == FS_BUSY && !second);
     close(fd);
@@ -54,6 +54,11 @@ int main(int argc, char **argv) {
     assert(fs_forget_v1(s,r,stat.node,2) == FS_INVALID);
     r.request_id++;
     assert(fs_forget_v1(s,r,stat.node,1) == FS_OK);
+    r.request_id++;
+    assert(fs_list_retain_v1(s,r,root,0,0,&e,1,&count,&version) == FS_OK && count == 1);
+    assert(fs_close_v1(&s) == FS_BUSY && s);
+    r.request_id++;
+    assert(fs_forget_v1(s,r,e.stat.node,1) == FS_OK);
     assert(fs_close_v1(&s) == FS_OK && !s);
     puts("C ABI OK");
 }

@@ -6,18 +6,18 @@ final class ReferenceFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations 
   private var current: Volume27?
 
   private func openResource(_ resource: FSResource) throws -> Core {
-    guard let path = resource as? FSPathURLResource, !path.isWritable else {
+    guard let path = resource as? FSPathURLResource else {
       throw POSIXError(.ENOTSUP)
     }
-    return try Core(path.url)
+    return try Core(path.url, writable: path.isWritable)
   }
 
   func probeResource(resource: FSResource) async throws -> FSProbeResult {
     try await worker.run {
       do {
-        let core = try self.openResource(resource)
-        try core.shutdown()
-        return .usable(name: "RustFSKit", containerID: FSContainerIdentifier(uuid: core.uuid))
+        guard let path = resource as? FSPathURLResource else { return .notRecognized }
+        let id = try Core.probe(path.url)
+        return .usable(name: "RustFSKit", containerID: FSContainerIdentifier(uuid: id))
       } catch let error as POSIXError where [.ENOENT, .ENOTSUP, .ENOTDIR].contains(error.code) {
         return .notRecognized
       }

@@ -5,7 +5,8 @@ func check(_ status: Int32) throws {
   guard status != 0 else { return }
   let codes: [POSIXErrorCode] = [
     .EIO, .ENOENT, .ESTALE, .EACCES, .EIO, .EINVAL, .EROFS,
-    .EBUSY, .ENOTSUP, .ENOSPC, .ECANCELED, .EFBIG, .ENOTDIR, .EISDIR,
+    .EBUSY, .ENOTSUP, .ENOSPC, .ECANCELED, .EFBIG, .ENOTDIR, .EISDIR, .EEXIST, .ENOTEMPTY,
+    .ENOATTR, .ERANGE,
   ]
   throw POSIXError(codes.indices.contains(Int(status)) ? codes[Int(status)] : .EIO)
 }
@@ -60,14 +61,16 @@ final class Worker {
 final class Core {
   private var handle: OpaquePointer?
   private var request = fs_request()
-  private let url: URL
+  let url: URL
+  let writable: Bool
   private var scoped = false
   private(set) var uuid = UUID()
   private(set) var items: [UInt64: Item] = [:]
 
-  init(_ url: URL) throws {
+  init(_ url: URL, writable: Bool = false) throws {
     self.url = url
-    guard url.isFileURL, fs_abi_version() >> 16 == 1, fs_abi_version() & 65535 >= 1 else {
+    self.writable = writable
+    guard url.isFileURL, fs_abi_version() >> 16 == 1, fs_abi_version() & 65535 >= 5 else {
       throw POSIXError(.ENOTSUP)
     }
     scoped = url.startAccessingSecurityScopedResource()
@@ -75,19 +78,33 @@ final class Core {
       let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
       guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
       defer { Darwin.close(fd) }
-      try check(fs_open_reference_v1(fd, 1, &handle, &request))
+      try check(fs_open_reference_v1(fd, writable ? 0 : 1, &handle, &request))
       var id = UUID().uuid
       try withUnsafeMutableBytes(of: &id) {
         try check(fs_volume_id_v1(handle, next(), $0.bindMemory(to: UInt8.self).baseAddress))
       }
       uuid = UUID(uuid: id)
-      var root = fs_entry_v1()
-      try check(fs_stat_entry_v1(handle, next(), fs_node(id: 1, generation: 1), &root))
+      var root = fs_entry_v2()
+      try check(fs_stat_entry_v2(handle, next(), fs_node(id: 1, generation: 1), &root))
       items[1] = Item(root)
     } catch {
       try? shutdown()
       throw error
     }
+  }
+
+  static func probe(_ url: URL) throws -> UUID {
+    guard url.isFileURL else { throw POSIXError(.ENOTSUP) }
+    let scoped = url.startAccessingSecurityScopedResource()
+    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+    let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    defer { Darwin.close(fd) }
+    var id = UUID().uuid
+    try withUnsafeMutableBytes(of: &id) {
+      try check(fs_probe_volume_id_v1(fd, $0.bindMemory(to: UInt8.self).baseAddress))
+    }
+    return UUID(uuid: id)
   }
 
   private func next() -> fs_request {
@@ -102,18 +119,127 @@ final class Core {
 
   func lookup(_ parent: Item, _ name: Data) throws -> Item {
     guard (1...255).contains(name.count) else { throw POSIXError(.EINVAL) }
-    var entry = fs_entry_v1()
+    var entry = fs_entry_v2()
     try name.withUnsafeBytes {
       try check(
-        fs_lookup_entry_v1(
+        fs_lookup_entry_v2(
           handle, next(), parent.key, $0.bindMemory(to: UInt8.self).baseAddress, UInt32(name.count),
           &entry))
     }
+    return retain(entry)
+  }
+
+  private func retain(_ entry: fs_entry_v2) -> Item {
     let id = entry.stat.node.id
     let item = items[id] ?? Item(entry)
+    item.entry = entry
     item.references += 1
     items[id] = item
     return item
+  }
+
+  func refresh(_ item: Item) throws {
+    if writable {
+      var stat = fs_entry_v2()
+      try check(fs_stat_entry_v2(handle, next(), item.key, &stat))
+      applyMetadata(stat, to: item)
+    }
+  }
+
+  private func applyMetadata(_ result: fs_entry_v2, to item: Item) {
+    item.entry.entry.stat = result.stat
+    item.entry.entry.parent = result.parent
+    item.entry.entry.mtime_ns = result.entry.mtime_ns
+    item.entry.entry.ctime_ns = result.entry.ctime_ns
+    item.entry.atime_ns = result.atime_ns
+  }
+
+  func create(_ parent: Item, name: Data, kind: UInt32, mode: UInt32) throws -> Item {
+    guard (1...255).contains(name.count) else { throw POSIXError(.EINVAL) }
+    var result = fs_entry_v2()
+    try name.withUnsafeBytes { bytes in
+      try check(
+        fs_create_v2(
+          handle, next(), parent.key, bytes.bindMemory(to: UInt8.self).baseAddress,
+          UInt32(bytes.count), kind, mode, &result))
+    }
+    return retain(result)
+  }
+
+  func remove(_ parent: Item, name: Data, item: Item) throws {
+    guard (1...255).contains(name.count) else { throw POSIXError(.EINVAL) }
+    try name.withUnsafeBytes { bytes in
+      try check(
+        fs_remove_v1(
+          handle, next(), parent.key, bytes.bindMemory(to: UInt8.self).baseAddress,
+          UInt32(bytes.count), item.entry.stat.kind, item.key))
+    }
+  }
+
+  func rename(
+    _ item: Item, from source: Item, name: Data, to destination: Item, newName: Data, over: Item?
+  )
+    throws
+  {
+    guard (1...255).contains(name.count), (1...255).contains(newName.count) else {
+      throw POSIXError(.EINVAL)
+    }
+    try name.withUnsafeBytes { old in
+      try newName.withUnsafeBytes { new in
+        try check(
+          fs_rename_v1(
+            handle, next(), source.key, old.bindMemory(to: UInt8.self).baseAddress,
+            UInt32(old.count), destination.key, new.bindMemory(to: UInt8.self).baseAddress,
+            UInt32(new.count), item.key, over?.key ?? fs_node(), over == nil ? 0 : 1))
+      }
+    }
+  }
+
+  func set(
+    _ item: Item, size: UInt64?, mode: UInt32?, accessed: timespec? = nil,
+    modified: timespec? = nil
+  ) throws {
+    func encode(_ time: timespec?) throws -> fs_time_v1 {
+      guard let time else { return fs_time_v1() }
+      guard let nanos = UInt32(exactly: time.tv_nsec), nanos < 1_000_000_000 else {
+        throw POSIXError(.EINVAL)
+      }
+      return fs_time_v1(seconds: Int64(time.tv_sec), nanos: nanos)
+    }
+    var result = fs_entry_v2()
+    var flags: UInt32 = 0
+    if size != nil { flags |= UInt32(FS_SET_SIZE) }
+    if mode != nil { flags |= UInt32(FS_SET_MODE) }
+    if accessed != nil { flags |= UInt32(FS_SET_ATIME) }
+    if modified != nil { flags |= UInt32(FS_SET_MTIME) }
+    try check(
+      fs_set_v2(
+        handle, next(), item.key, flags, size ?? 0, mode ?? 0,
+        encode(accessed), encode(modified), &result))
+    applyMetadata(result, to: item)
+  }
+
+  func write(_ file: Item, offset: off_t, contents: Data) throws -> Int {
+    guard offset >= 0, offset <= Int64.max - Int64(contents.count) else {
+      throw POSIXError(.EINVAL)
+    }
+    var done = 0
+    var result = fs_entry_v2()
+    return try contents.withUnsafeBytes { bytes in
+      while done < bytes.count {
+        let count = min(bytes.count - done, 1 << 20)
+        let status = fs_write_v2(
+          handle, next(), file.key, 0, UInt64(offset) + UInt64(done),
+          bytes.bindMemory(to: UInt8.self).baseAddress?.advanced(by: done), UInt32(count), &result)
+        if status != 0 {
+          if done == 0 { try check(status) }
+          break
+        }
+        done += count
+        applyMetadata(result, to: file)
+      }
+      return done
+    }
   }
 
   func release(_ item: Item) throws {
@@ -123,15 +249,15 @@ final class Core {
     items.removeValue(forKey: item.key.id)
   }
 
-  func list(_ parent: Item, after cookie: UInt64, verifier: UInt64, consume: (fs_entry_v1) -> Bool)
+  func list(_ parent: Item, after cookie: UInt64, verifier: UInt64, consume: (fs_entry_v2) -> Bool)
     throws
   {
-    var page = [fs_entry_v1](repeating: fs_entry_v1(), count: 128)
+    var page = [fs_entry_v2](repeating: fs_entry_v2(), count: 128)
     var cursor = cookie
     while true {
       var n: UInt32 = 0
       var version: UInt64 = 0
-      let status = fs_list_v1(
+      let status = fs_list_v2(
         handle, next(), parent.key, cursor, verifier, &page, 128, &n, &version)
       if status == FS_STALE.rawValue { throw FSError(.invalidDirectoryCookie) }
       try check(status)
@@ -162,6 +288,67 @@ final class Core {
     return done
   }
 
+  private func checkXattr(_ status: Int32) throws {
+    if status == FS_TOO_LARGE.rawValue { throw POSIXError(.E2BIG) }
+    try check(status)
+  }
+
+  func getXattr(_ item: Item, name: Data) throws -> Data {
+    guard (1...255).contains(name.count) else { throw POSIXError(.EINVAL) }
+    let capacity = Int(FS_XATTR_SIZE_LIMIT)
+    var value = Data(count: capacity)
+    var count: UInt32 = 0
+    try name.withUnsafeBytes { key in
+      try value.withUnsafeMutableBytes { dst in
+        try checkXattr(
+          fs_get_xattr_v1(
+            handle, next(), item.key, UInt32(FS_XATTR_DARWIN),
+            key.bindMemory(to: UInt8.self).baseAddress, UInt32(key.count),
+            dst.bindMemory(to: UInt8.self).baseAddress, UInt32(capacity), &count))
+      }
+    }
+    value.count = Int(count)
+    return value
+  }
+
+  func listXattrs(_ item: Item) throws -> [FSFileName] {
+    let capacity = Int(FS_XATTR_SIZE_LIMIT)
+    var names = Data(count: capacity)
+    var count: UInt32 = 0
+    try names.withUnsafeMutableBytes { dst in
+      try checkXattr(
+        fs_list_xattrs_v1(
+          handle, next(), item.key, UInt32(FS_XATTR_DARWIN),
+          dst.bindMemory(to: UInt8.self).baseAddress, UInt32(capacity), &count))
+    }
+    return names.prefix(Int(count)).split(separator: 0).map { FSFileName(data: Data($0)) }
+  }
+
+  func setXattr(_ item: Item, name: Data, value: Data?, policy: FSVolume.SetXattrPolicy) throws {
+    let operation: Int32
+    switch policy {
+    case .alwaysSet: operation = FS_XATTR_SET
+    case .mustCreate: operation = FS_XATTR_CREATE
+    case .mustReplace: operation = FS_XATTR_REPLACE
+    case .delete: operation = FS_XATTR_REMOVE
+    @unknown default: throw POSIXError(.EINVAL)
+    }
+    guard (1...255).contains(name.count), (value == nil) == (policy == .delete) else {
+      throw POSIXError(.EINVAL)
+    }
+    let contents = value ?? Data()
+    guard contents.count <= Int(FS_XATTR_SIZE_LIMIT) else { throw POSIXError(.E2BIG) }
+    try name.withUnsafeBytes { key in
+      try contents.withUnsafeBytes { data in
+        try checkXattr(
+          fs_set_xattr_v1(
+            handle, next(), item.key, UInt32(FS_XATTR_DARWIN),
+            key.bindMemory(to: UInt8.self).baseAddress, UInt32(key.count),
+            data.bindMemory(to: UInt8.self).baseAddress, UInt32(data.count), UInt32(operation)))
+      }
+    }
+  }
+
   func sync() throws {
     var sequence: UInt64 = 0
     try check(fs_barrier_v1(handle, next(), &sequence))
@@ -180,45 +367,58 @@ final class Core {
     }
   }
 
-  deinit { try? shutdown() }
+  deinit {
+    do {
+      try shutdown()
+    } catch {
+      // No queue operation retains this object at deinit, so the session is drained.
+      _ = fs_abandon_v1(&handle)
+      if scoped { url.stopAccessingSecurityScopedResource() }
+    }
+  }
 }
 
-extension fs_entry_v1 {
+extension fs_entry_v2 {
+  var stat: fs_stat_v1 { entry.stat }
+  var parent: UInt64 { entry.parent }
   var display: FSFileName {
-    var bytes = name
-    return withUnsafeBytes(of: &bytes) { FSFileName(data: Data($0.prefix(Int(name_len)))) }
+    var bytes = entry.name
+    return withUnsafeBytes(of: &bytes) { FSFileName(data: Data($0.prefix(Int(entry.name_len)))) }
   }
   var type: FSItem.ItemType { stat.kind == 2 ? .directory : .file }
   static func identifier(_ id: UInt64) -> FSItem.Identifier {
     id == 1 ? .rootDirectory : FSItem.Identifier(id + 1)
   }
-  var attributes: FSItem.Attributes {
+  var attributes: FSItem.Attributes { attributes(writable: false) }
+  func attributes(writable: Bool) -> FSItem.Attributes {
     let a = FSItem.Attributes()
     a.type = type
     a.fileID = Self.identifier(stat.node.id)
-    a.parentID = stat.node.id == 1 ? .parentOfRoot : Self.identifier(parent)
+    a.parentID = stat.node.id == 1 || parent == 0 ? .parentOfRoot : Self.identifier(parent)
     a.size = stat.size
     a.uid = geteuid()
     a.gid = getegid()
-    a.mode = stat.mode & (type == .directory ? 0o500 : 0o400)
-    a.linkCount = type == .directory ? 2 : 1
+    a.mode =
+      stat.mode & (type == .directory ? (writable ? 0o700 : 0o500) : (writable ? 0o600 : 0o400))
+    a.linkCount = parent == 0 ? 0 : (type == .directory ? 2 : 1)
     a.inhibitKernelOffloadedIO = true
     func stamp(_ ns: Int64) -> timespec {
       let (s, n) = Int(ns).quotientAndRemainder(dividingBy: 1_000_000_000)
       return timespec(tv_sec: n < 0 ? s - 1 : s, tv_nsec: n < 0 ? n + 1_000_000_000 : n)
     }
-    a.modifyTime = stamp(mtime_ns)
-    a.changeTime = stamp(ctime_ns)
+    a.accessTime = stamp(atime_ns)
+    a.modifyTime = stamp(entry.mtime_ns)
+    a.changeTime = stamp(entry.ctime_ns)
     return a
   }
 }
 
 final class Item: FSItem {
-  let entry: fs_entry_v1
+  var entry: fs_entry_v2
   var key: fs_node { entry.stat.node }
   var references: UInt64 = 0
   var modes: FSVolume.OpenModes = []
-  init(_ entry: fs_entry_v1) {
+  init(_ entry: fs_entry_v2) {
     self.entry = entry
     super.init()
   }

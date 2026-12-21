@@ -13,3 +13,8 @@ with tempfile.TemporaryDirectory() as tmp:
         subprocess.run([program, volume], check=True)
     assert subprocess.check_output([cli, "cat", volume, "hello.txt"]) == b"Hello from Rust-FSKit!\n"
     assert list(volume.iterdir()) == [db] and original == db.read_bytes()
+
+    writable = Path(tmp) / "Writable"
+    subprocess.run([cli, "demo", writable], check=True)
+    subprocess.run(["target/bridge", writable, "--write"], check=True)
+    assert subprocess.check_output([cli, "cat", writable, "hello.txt"]) == b"replace"

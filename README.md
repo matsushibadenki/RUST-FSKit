@@ -1,6 +1,6 @@
 # Rust-FSKit
 
-[設計書 v1.0](docs/Rust-FSKit-Architecture.md) に沿った読み取り専用の評価実装です。RustがSQLite参照ボリュームを開き、macOS 27ではSwift製FSKit拡張、Linuxではlibfuse3から同じC ABIを呼びます。移植元のドライバやディスク形式は未指定です。実データの変換は行いません。
+[設計書 v1.0](docs/Rust-FSKit-Architecture.md) に沿った評価実装です。既定のマウントは読み取り専用です。参照ボリュームはCLIで編集でき、検証用の読み書きマウントも選択できます。RustがSQLite参照ボリュームを開き、macOS 27ではSwift製FSKit拡張、Linuxではlibfuse3から同じC ABIを呼びます。移植元のドライバやディスク形式は未指定です。実データの変換は行いません。
 
 ## マウントせずに試す
 
@@ -17,8 +17,24 @@ target/debug/backend-reference cat target/hello-volume hello.txt
 
 - 評価対象はローカルの専用ディレクトリ（所有者本人、モード0700）に置いた `volume.sqlite` です。設計付録と同じ [DDL](reference/schema.sql) を使います。
 - 閲覧時はディレクトリを排他ロックします。読み取り専用の不変スナップショットとして開くため、別のアプリでの同時編集やファイルの差し替えは対象外です。ロックは協調型です。NAS、同期フォルダ、実運用中のDBは使用しないでください。
-- WAL・SHM・ジャーナルが残っているときは接続を拒否します。補助ファイルは削除せず、書き込み元を停止して整合した複製で復旧してください。自動復旧・移行は行いません。
+- WAL・SHM・ジャーナルが残っているときは接続を拒否します。補助ファイルは削除せず、書き込み元を停止して整合した複製で復旧してください。読み取り専用で開く処理は自動復旧や形式更新を行いません。
 - 参照形式は物理ブロック配置を提供しないため、通常I/Oに固定しています。直接転送の適用条件は [routing.rs](crates/fs-core/src/routing.rs) で検査します。性能や電源断耐性は未測定です。
+
+## 参照ボリュームの読み書き
+
+マウントを取り出してから、CLIで評価用ボリュームを編集します。パスはボリューム内の相対パスです。
+
+```sh
+target/debug/backend-reference mkdir target/hello-volume notes
+printf 'Hello!\n' | target/debug/backend-reference put target/hello-volume notes/message.txt
+target/debug/backend-reference cat target/hello-volume notes/message.txt
+```
+
+- `put DIRECTORY PATH < INPUT` はファイルを作成するか、既存ファイルの内容全体を置き換えます。既存ファイルのIDと拡張属性を保持します。
+- `write DIRECTORY PATH OFFSET < INPUT` は指定位置から最大1 MiBを書き込みます。`truncate DIRECTORY PATH SIZE` で長さを変更できます。オフセットと長さの単位はバイトです。
+- `mv DIRECTORY SOURCE DESTINATION` で名前や場所を変更できます。既存の宛先を置き換える場合は末尾に `--replace` を指定します。`rm` はファイル、`rmdir` は空のディレクトリを削除します。
+- 各変更は排他ロック下のSQLiteトランザクションで確定します。書き込み接続ではWALと `synchronous=FULL` を使い、CLI終了時にチェックポイントを行います。チェックポイントだけが失敗した場合は、編集を再実行せず `sync DIRECTORY` を実行してください。異常終了後も `sync` で参照ボリュームのWALを検証して再開できます。 [SQLite WAL](https://www.sqlite.org/wal.html)
+- 名前変更・削除の前に開いたハンドルからは、以前と同じファイルを読み書きできます。マウント中の参照ボリュームをCLIから同時に編集することはできません。
 
 ## macOS 27 / Apple Silicon
 
@@ -59,7 +75,32 @@ cat target/linux-mount/hello.txt
 fusermount3 -u target/linux-mount
 ```
 
-`make linux-test` はDocker内でRust、C ABI、libfuse3のプロトコル試験を実行します。マウント権限やデバイスの追加は不要です。実装はシングルスレッド、通常のreaddir、読み取り専用です。
+`make linux-test` はDocker内でRust、C ABI、libfuse3のプロトコル試験を実行します。マウント権限やデバイスの追加は不要です。実装はシングルスレッドで読み取り専用です。カーネルが対応していれば `readdirplus` で名前と属性を一括取得します。 [libfuseのreaddirplus仕様](https://libfuse.github.io/doxygen/structfuse__lowlevel__ops.html)
+
+### 実験的な読み書きマウント
+
+Linuxでは `rustfs --experimental-write SOURCE MOUNTPOINT` を使います。macOSの検証ホストでは「読み書きでマウント（実験機能）…」を選びます。どちらの経路でも、所有者専用の新規テストボリュームを使用してください。
+
+読み書きマウントは、ファイル・ディレクトリの作成、部分書き込み、サイズ・所有者モードの変更、削除、renameによる原子的な置換、同期に対応します。リンクと共有ユーザー向けのアクセス権は今後の対象です。
+
+`make linux-mount-test` は、DockerのLinuxゲストで `/dev/fuse` を使い、一般ユーザーで使い捨ての参照ボリュームをマウントし、保存・置換を試します。置換前後にFUSEプロセスを強制終了し、再マウントでWALを復旧します。この試験はホストのボリュームをマウントしません。
+
+macOSではホストに `com.apple.developer.fskit.mount`、拡張側に `com.apple.developer.fskit.fsmodule` を認可した署名環境が必要です。現在の検証環境では署名済み実マウントが未確認です。プロセス内ではSwiftからRustへの書き込み、切り詰め、置換と旧ファイルの読み取りを試験しています。 [Apple FSKitマウントAPI](https://developer.apple.com/documentation/fskit/fsclient/mountsinglevolume%28resource%3Abundleid%3Aoptions%3Acompletionhandler%3A%29)
+
+### 時刻とディレクトリ列挙
+
+- アクセス時刻（atime）と更新時刻（mtime）を、ナノ秒精度で個別に変更できます。Linuxの `utimensat` では現在時刻と変更省略も指定できます。ctimeは変更時に更新されます。読み取りに伴うatimeの自動更新と作成時刻の変更は対象外です。 [Linuxの時刻変更仕様](https://man7.org/linux/man-pages/man2/utimensat.2.html)
+- 参照ボリュームの形式v2は、atimeと親・子IDの索引を追加します。既存のv1は読み取り専用でそのまま開けます。読み書きで開くと、整合性検査後にSQLiteトランザクションでv2へ更新し、初期atimeを既存のmtimeから設定します。v1専用の旧ビルドで同じボリュームを開く予定がある場合は、更新前のコピーを保管してください。
+- Linuxのv2ボリュームは、inode ID順に列挙します。再開位置のinodeが削除されても、次のIDから継続します。`readdir` と `readdirplus` は同じ位置を使います。列挙中に変更されなかった項目は一度ずつ返ります。追加・削除・移動された項目の見え方は変更のタイミングに依存します。 [libfuseのディレクトリ列挙仕様](https://libfuse.github.io/doxygen/structfuse__lowlevel__ops.html)
+
+### 拡張属性
+
+拡張属性はファイルやディレクトリの識別子にひも付きます。取得・一覧・設定・削除に対応し、名称変更と再マウントを経ても値を保持します。読み取り専用マウントでは取得と一覧を利用できます。
+
+- Linuxは `user.*` を公開します。macOSは一般の属性名に加えてFinder情報、Finderのメタデータ、テキストエンコーディング、上限内のリソースフォークを扱います。ACL、セキュリティラベル、OS固有の保護対象属性は対象外です。
+- 属性名は最大255バイトです。1属性のバイナリ値と、各項目の名前一覧は最大64 KiBです。空の値も保存できます。
+- `make linux-mount-test` は一般ユーザーの実マウントで、作成・置換・削除、短いバッファ、バイナリ値、通常取り出しと強制終了後の再マウントを検証します。 [libfuseの拡張属性仕様](https://libfuse.github.io/doxygen/structfuse__lowlevel__ops.html)
+- macOSの署名済み実機では専用の手順を使用できます。 [FSKit拡張属性の実機試験](docs/FSKit-Xattr-Verification.md) · [Apple FSKitのXattrHandler](https://developer.apple.com/documentation/fskit/fsvolume/xattrhandler)
 
 ## 構成と検証
 
@@ -67,9 +108,13 @@ fusermount3 -u target/linux-mount
 |---|---|
 | [fs-core](crates/fs-core/src/lib.rs) | ボリューム単位のセッション、世代、名前、参照、範囲検査、同期 |
 | [backend-reference](crates/backend-reference/src/lib.rs) | SQLite、整合性検査、索引による分割列挙、64 KiB単位のチャンクと穴の読み取り |
-| [fs-ffi](crates/fs-ffi/src/lib.rs) / [ヘッダー](include/fs_core.h) | ABI 1.0の関数と、1.1で追加したボリュームID、表示名・属性、一覧取得 |
+| [fs-ffi](crates/fs-ffi/src/lib.rs) / [ヘッダー](include/fs_core.h) | ボリュームID、表示名・属性、一覧取得、列挙時の参照取得、異常終了時の解放、更新操作と書き込みセッション、拡張属性、ABI 1.5の時刻・Linux列挙 |
 | [Extension](macos/Extension/Volume27.swift) / [Host](macos/Host/MountController.swift) | FSItem管理、読み取り、マウント要求と取り出し |
 | [adapter-fuse3](crates/adapter-fuse3/main.c) | Linuxのコールバック、inodeとopen参照、エラー変換 |
 | [試験](crates/backend-reference/tests/snapshot.rs) / [結合試験](tests) | 10万件の列挙、4 GiB超の疎ファイル、別プロセスとの排他、異常入力、Swift・C・libfuse3経路 |
 
 `make test` はRustの書式・Clippy・試験、DDL一致、設計付録のPythonモデルを検査します。Pythonモデルの更新・障害注入テストはRustの書き込み機能を検証するものではありません。開発状況は [ロードマップ](docs/ROADMAP.md) に記載しています。
+
+## ライセンス
+
+Rust-FSKitの独自コードと文書はMITライセンスです。FUSEとの互換性は、公開仕様と既存実装の動作を参考にして新規実装で確保します。外部依存や、取り込みが必要になったファイルには配布元のライセンスを適用します。 [MITライセンス](LICENSE) · [第三者コンポーネント](THIRD_PARTY_NOTICES.md)

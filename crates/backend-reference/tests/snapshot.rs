@@ -149,7 +149,7 @@ fn reject_corrupt_and_unrecognized() {
         "DELETE FROM entries",
         "INSERT INTO nodes(kind,mode) VALUES('dir',448),('dir',448); INSERT INTO entries VALUES(3,x'61',x'61',4),(4,x'62',x'62',3)",
         "INSERT INTO nodes(kind,mode) VALUES('file',384); INSERT INTO entries VALUES(2,x'61',x'61',3)",
-        "PRAGMA user_version=2",
+        "PRAGMA user_version=99",
         "DROP TABLE xattrs",
     ] {
         let (tmp, dir) = fixture();
