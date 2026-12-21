@@ -1,6 +1,7 @@
 //! Session, lookup references and read operations for a reference volume.
 #![forbid(unsafe_code)]
 
+pub mod offload;
 pub mod routing;
 use std::collections::HashMap;
 use unicode_normalization::UnicodeNormalization;

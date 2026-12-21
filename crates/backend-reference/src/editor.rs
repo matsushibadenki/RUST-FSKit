@@ -440,8 +440,12 @@ impl Editor {
                 return Err(Error::Stale.into());
             }
             removed = rename_targets(db, &src, &dst, node, replace, |_| true)?;
+            #[cfg(feature = "mount-crash-injection")]
+            pause_rename_for_crash_test("before-rename-commit");
             Ok(true)
         })?;
+        #[cfg(feature = "mount-crash-injection")]
+        pause_rename_for_crash_test("after-rename-commit");
         Ok(removed)
     }
 
@@ -604,6 +608,18 @@ impl Editor {
             rename_targets(db, &src, &dst, node, replace, |key| open.contains_key(&key))?;
             Ok(true)
         })
+    }
+}
+
+#[cfg(feature = "mount-crash-injection")]
+fn pause_rename_for_crash_test(stage: &str) {
+    if std::env::var("RUSTFSKIT_TEST_CRASH_STAGE").as_deref() == Ok(stage) {
+        // The parent observes this marker and kills the FUSE server. Keep the
+        // request in flight so no reply or cleanup can change the crash point.
+        eprintln!("RUSTFSKIT_CRASH_READY {stage}");
+        loop {
+            std::thread::park();
+        }
     }
 }
 

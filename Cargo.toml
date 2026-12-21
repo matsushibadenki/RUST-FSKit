@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/fs-core", "crates/backend-reference", "crates/fs-ffi"]
+members = ["crates/fs-core", "crates/backend-reference", "crates/fs-ffi", "crates/backend-fat16"]
 
 [workspace.package]
 edition = "2024"

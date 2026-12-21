@@ -35,3 +35,8 @@ linux-test:
 .PHONY: linux-mount-test
 linux-mount-test: linux-test
 	docker run --rm --network none --device=/dev/fuse --cap-add SYS_ADMIN rust-fskit-check runuser -u nobody -- python3 tests/mount_linux.py
+
+CRASH_CYCLES ?= 1000
+.PHONY: linux-crash-test
+linux-crash-test: linux-test
+	docker run --rm --network none --device=/dev/fuse --cap-add SYS_ADMIN rust-fskit-check runuser -u nobody -- python3 tests/mount_linux_crash.py --cycles "$(CRASH_CYCLES)"

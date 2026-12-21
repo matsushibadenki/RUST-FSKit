@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "backend-fat16"
+version = "0.1.0"
+dependencies = [
+ "fs-core",
+ "tempfile",
+]
+
+[[package]]
 name = "backend-reference"
 version = "0.1.0"
 dependencies = [

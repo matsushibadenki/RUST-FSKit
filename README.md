@@ -102,12 +102,31 @@ macOSではホストに `com.apple.developer.fskit.mount`、拡張側に `com.ap
 - `make linux-mount-test` は一般ユーザーの実マウントで、作成・置換・削除、短いバッファ、バイナリ値、通常取り出しと強制終了後の再マウントを検証します。 [libfuseの拡張属性仕様](https://libfuse.github.io/doxygen/structfuse__lowlevel__ops.html)
 - macOSの署名済み実機では専用の手順を使用できます。 [FSKit拡張属性の実機試験](docs/FSKit-Xattr-Verification.md) · [Apple FSKitのXattrHandler](https://developer.apple.com/documentation/fskit/fsvolume/xattrhandler)
 
+### Linuxの強制終了・復旧試験
+
+`make linux-crash-test` はLinuxゲスト内の使い捨てボリュームを一般ユーザーで実マウントし、保存・置換・復旧を1,000回繰り返します。短い動作確認では `make linux-crash-test CRASH_CYCLES=5` を使えます。
+
+1,000回の場合、ファイル同期前、一時ファイルと親の同期後、置換のコミット前、コミット成功後の応答前、置換後の親ディレクトリ同期後で各200回ずつサーバーを `SIGKILL` します。SQLiteのコミット境界で止める2種類の試験には、通常ビルドから分離した専用実行ファイルを使います。
+
+回復後のパス・バイト列・一時ファイルの有無を照合し、置換前に開いていた記述子は旧内容を保持することを確認します。結果は最後にJSONで出力します。物理電源断は別試験です。 [受入条件と実行結果](docs/ROADMAP.md)
+
+## カーネル直接転送の検証基盤
+
+Rustの `fs_core::offload` は、読み取り専用のブロック媒体を扱う将来のバックエンド向けです。形式パーサーが排他下で確定した割当に対して、媒体の端点、ブロック境界、所有者、予約・共有領域、ファイル全体の論理範囲を検証します。疎ファイル、非整列の末尾、変換が必要なデータは直接転送の対象外です。個々のエクステントはSDKの長さ上限以内に分割します。 [Apple FSExtentPacker](https://developer.apple.com/documentation/fskit/fsextentpacker)
+
+完了待ちはセッション・媒体・ファイルの世代・操作IDで区別します。分割マップは受理された最後のバイトの次から再開し、重複完了で参照を二重に解放しません。ID 0の照会に完了待ちは作りません。照会結果もカーネルに保持され得るため、媒体の割当は個々の完了や切断だけでは解放せず、OSによるI/O停止の確認まで固定します。完了済みIDはセッション中に保持し、上限に達した場合は新規の追跡操作を拒否します。 [Appleのブロックマップ仕様](https://developer.apple.com/documentation/fskit/fsvolume/kerneloffloadediohandler)
+
+`backend-fat16` は、評価用の読み取り専用FAT16イメージから、ルート直下にある通常ファイルの割当を抽出します。破損した割当を拒否し、断片化したファイルの物理範囲からデータを復元できることを、`cargo test --locked -p backend-fat16` で確認できます。独立ツールとの照合には `mkfs.fat` と `mcopy` を用意し、`cargo test --locked -p backend-fat16 -- --ignored` を実行します。 [FAT16の検証記録](docs/ROADMAP.md#fat16イメージの割当検証)
+
+共通の範囲検証と完了管理は `cargo test --locked -p fs-core --test offload` で確認できます。SQLite参照ボリュームは通常I/Oで動作します。FSKitの転送コールバックと実媒体の結合は今後の作業です。 [開発状況](docs/ROADMAP.md)
+
 ## 構成と検証
 
 | 場所 | 内容 |
 |---|---|
 | [fs-core](crates/fs-core/src/lib.rs) | ボリューム単位のセッション、世代、名前、参照、範囲検査、同期 |
 | [backend-reference](crates/backend-reference/src/lib.rs) | SQLite、整合性検査、索引による分割列挙、64 KiB単位のチャンクと穴の読み取り |
+| [backend-fat16](crates/backend-fat16/src/lib.rs) | 評価用FAT16イメージの割当解析と直接読取用の物理範囲 |
 | [fs-ffi](crates/fs-ffi/src/lib.rs) / [ヘッダー](include/fs_core.h) | ボリュームID、表示名・属性、一覧取得、列挙時の参照取得、異常終了時の解放、更新操作と書き込みセッション、拡張属性、ABI 1.5の時刻・Linux列挙 |
 | [Extension](macos/Extension/Volume27.swift) / [Host](macos/Host/MountController.swift) | FSItem管理、読み取り、マウント要求と取り出し |
 | [adapter-fuse3](crates/adapter-fuse3/main.c) | Linuxのコールバック、inodeとopen参照、エラー変換 |

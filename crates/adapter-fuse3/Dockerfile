@@ -6,3 +6,8 @@ RUN cargo build --locked && cargo test --locked
 RUN cc -std=c11 -Wall -Wextra -Werror -Iinclude crates/adapter-fuse3/main.c target/debug/libfs_ffi.a $(pkg-config --cflags --libs fuse3) -ldl -lm -o target/rustfs
 RUN cc -D_GNU_SOURCE -std=c11 -Wall -Wextra -Werror -Iinclude tests/abi.c target/debug/libfs_ffi.a -ldl -lpthread -lm -o target/abi && target/debug/backend-reference demo target/demo && target/abi target/demo
 RUN cc -std=c11 -Wall -Wextra -Werror -Iinclude tests/fuse.c target/debug/libfs_ffi.a $(pkg-config --cflags --libs fuse3) -ldl -lm -o target/fuse-test && target/fuse-test
+
+
+# Separate executable whose rename transaction can pause for an external SIGKILL.
+RUN cargo build --locked -p fs-ffi --features mount-crash-injection --target-dir target/crash
+RUN cc -std=c11 -Wall -Wextra -Werror -Iinclude crates/adapter-fuse3/main.c target/crash/debug/libfs_ffi.a $(pkg-config --cflags --libs fuse3) -ldl -lm -o target/rustfs-crash-test

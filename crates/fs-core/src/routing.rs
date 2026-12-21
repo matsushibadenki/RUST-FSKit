@@ -9,7 +9,7 @@ pub struct Capabilities {
     pub raw_bytes: bool,
     pub passed_acceptance: bool,
 }
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Route {
     UserSpace,
     KernelRead,

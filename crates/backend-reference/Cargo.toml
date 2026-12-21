@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+mount-crash-injection = []
+
 [dependencies]
 fs-core.workspace = true
 rustix.workspace = true
