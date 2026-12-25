@@ -52,7 +52,7 @@ make mac-build
 1. `make mac-project` で生成した `macos/RustFSKit.xcodeproj` を開きます。共通の `RUSTFS_BUNDLE` を利用可能な固有のIDに変更し、両ターゲットに開発チームを指定します。拡張IDには自動で `.module` が付きます。
 2. ホストの `com.apple.developer.fskit.mount` と拡張の `com.apple.developer.fskit.fsmodule` を利用できるプロファイルで署名します。XcodeからRustFSKitを起動し、システム設定で拡張を有効にします。
 3. メニューバーのドライブアイコンから「読み取り専用でマウント…」を選び、作成した専用ディレクトリを指定します。FSKitから返ったマウント先をFinderで開きます。パスを決め打ちしません。
-4. `hello.txt` のプレビューとコピーを確認します。ホストを終了し、再度ファイルを読めることを確認してFinderで取り出します。ホスト起動中はメニューからも取り出しを要求できます。試作ホストは再起動前の接続を一覧に復元しません。
+4. `hello.txt` のプレビューとコピーを確認します。ホストを終了し、終了後もファイルを読めることを確認します。macOSを起動したままホストを再起動し、メニューに「Finderで表示」と「取り出す」が復元されることを確認して取り出します。
 5. 上記を繰り返して設計書のA01を検証し、二重接続、権限不足、スリープ復帰も確認します。署名なしのビルドやプロセス内テストだけでは合格にできません。
 
 [FSVolume.Handler](https://developer.apple.com/documentation/fskit/fsvolume/handler) および [FSClient](https://developer.apple.com/documentation/fskit/fsclient) を使用しています。拡張はSwiftから静的リンクしたRustを呼び出し、管理ホストにファイル内容を渡しません。
@@ -118,7 +118,11 @@ Rustの `fs_core::offload` は、読み取り専用のブロック媒体を扱�
 
 `backend-fat16` は、評価用の読み取り専用FAT16イメージから、ルート直下にある通常ファイルの割当を抽出します。破損した割当を拒否し、断片化したファイルの物理範囲からデータを復元できることを、`cargo test --locked -p backend-fat16` で確認できます。独立ツールとの照合には `mkfs.fat` と `mcopy` を用意し、`cargo test --locked -p backend-fat16 -- --ignored` を実行します。 [FAT16の検証記録](docs/ROADMAP.md#fat16イメージの割当検証)
 
-共通の範囲検証と完了管理は `cargo test --locked -p fs-core --test offload` で確認できます。SQLite参照ボリュームは通常I/Oで動作します。FSKitの転送コールバックと実媒体の結合は今後の作業です。 [開発状況](docs/ROADMAP.md)
+共通の範囲検証と完了管理は `cargo test --locked -p fs-core --test offload` で確認できます。評価用FSKitアダプターは公開IOKitで媒体全体の書き込み可否と登録IDを照合します。`make test-mac` は合成媒体を使い、分割マップ・重複完了・切断後の解放を検証します。実媒体の直接転送は、OS全体での書き込み排他を確認するまで無効です。SQLite参照ボリュームは通常I/Oで動作します。 [開発状況](docs/ROADMAP.md)
+
+`make test-mac` の後に `python3 tests/check_media_observation.py` を実行すると、マウントせずに接続した使い捨てイメージで、IOKitの書き込み可否とデバイスopenの排他を再確認できます。 [試験と結果](docs/ROADMAP.md#媒体全体の書き込み可否と完了通知)
+
+FSKitの評価用ブロック経路では、FAT16の認識・ロード・読み取り専用検査に同じRustバリデーターを使用します。`make test-mac` では正常、別形式、破損の各イメージを判定し、検査によるイメージの変更がないことを確認します。 [認識と検査の記録](docs/ROADMAP.md#fat16ブロック媒体の認識と読み取り専用検査)
 
 ## 構成と検証
 

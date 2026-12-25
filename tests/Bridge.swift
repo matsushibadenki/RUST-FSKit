@@ -3,6 +3,19 @@ import Foundation
 
 @main struct BridgeTest {
   static func main() async throws {
+    if CommandLine.arguments.contains("--offload") {
+      try wholeMediaTest()
+      try await offloadTest()
+      return
+    }
+    if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "--media-observation" {
+      try liveMediaTest(bsdName: CommandLine.arguments[2], expected: CommandLine.arguments[3])
+      return
+    }
+    if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "--fat16-image" {
+      try await checkFAT16Image(CommandLine.arguments[2], outcome: CommandLine.arguments[3])
+      return
+    }
     let url = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
     if CommandLine.arguments.contains("--write") {
       try writableTest(url)
@@ -14,6 +27,7 @@ import Foundation
     precondition(result.containerID?.uuid == core.uuid)
     let volume = Volume27(core, worker: Worker())
     precondition(volume.requestedMountOptions == .readOnly)
+    precondition(volume.unsupportedLinkCreation.code == .EROFS)
     precondition(volume.volumeID.uuid == core.uuid)
     let root = core.items[1]!
     precondition(root.entry.attributes.fileID == .rootDirectory)
@@ -26,6 +40,12 @@ import Foundation
     let item = try core.lookup(root, Data(names[0].utf8))
     let again = try core.lookup(root, Data(names[0].utf8))
     precondition(item === again && item.references == 2)
+    do {
+      try item.validateIdentity(fs_node(id: item.key.id, generation: item.key.generation + 1))
+      preconditionFailure("A cached item accepted another generation")
+    } catch let error as POSIXError {
+      precondition(error.code == .ESTALE && item.references == 2)
+    }
     precondition(item.entry.attributes.inhibitKernelOffloadedIO)
     var data = Data(count: 512)
     let n = try data.withUnsafeMutableBytes {
@@ -50,6 +70,7 @@ import Foundation
     let core = try Core(url, writable: true)
     let volume = Volume27(core, worker: Worker())
     precondition(volume.requestedMountOptions.isEmpty)
+    precondition(volume.unsupportedLinkCreation.code == .ENOTSUP)
     let root = core.items[1]!
     let target = Data("hello.txt".utf8)
     let old = try core.lookup(root, target)

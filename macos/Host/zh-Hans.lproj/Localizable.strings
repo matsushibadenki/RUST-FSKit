@@ -4,3 +4,12 @@
 "File System Extensions…" = "文件系统扩展…";
 "Quit RustFSKit" = "退出 RustFSKit";
 "Mount Read–Write (Experimental)…" = "以读写方式挂载（实验功能）…";
+"OK" = "好";
+"Mount permission is missing" = "缺少挂载权限";
+"Use a build signed with the com.apple.developer.fskit.mount entitlement." = "请使用包含 com.apple.developer.fskit.mount 权限的已签名版本。";
+"RustFSKit extension was not found" = "找不到 RustFSKit 扩展";
+"Install a signed RustFSKit app that includes the file system extension." = "请安装包含文件系统扩展的已签名 RustFSKit 应用。";
+"RustFSKit extension is disabled" = "RustFSKit 扩展未启用";
+"Enable RustFSKit in File System Extensions in System Settings." = "请在“系统设置”的“文件系统扩展”中启用 RustFSKit。";
+"Mount could not be verified" = "无法验证挂载位置";
+"Check Finder for the volume returned by macOS." = "请在访达中查看对应的宗卷。";

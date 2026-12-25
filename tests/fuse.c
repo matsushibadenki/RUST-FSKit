@@ -48,10 +48,39 @@ static void send_request(struct fuse_session *se, int opcode, uint64_t id,
     assert(replies==1 && response.header.unique==seq && response.header.error==-error);
 }
 
+static void check_node_cache(void) {
+    struct volume v = {0};
+    struct inode root = {.key={FUSE_ROOT_ID,1}};
+    assert(!init_nodes(&v,&root));
+    assert(!register_lookup(&v,(fs_node){2,1}));
+    struct inode *open = *slot(&v,2);
+    open->opens = 1;
+    for (uint64_t id=3; id<=100001; id++) assert(!register_lookup(&v,(fs_node){id,1}));
+    assert(v.node_count == 100001 && v.buckets >= v.node_count);
+    assert(*slot(&v,1) == &root && *slot(&v,2) == open && open->refs == 1);
+    assert(register_lookup(&v,(fs_node){2,2}) == ESTALE);
+    open->refs = 0;
+    drop(&v,2,0);
+    assert(*slot(&v,2) == open && register_lookup(&v,(fs_node){2,2}) == ESTALE);
+    open->opens = 0;
+    drop(&v,2,0);
+    assert(!register_lookup(&v,(fs_node){2,2}));
+    for (uint64_t id=2; id<=100001; id++) {
+        struct inode *n = *slot(&v,id);
+        assert(n && n->key.generation == (id == 2 ? 2 : 1) && n->refs == 1);
+        n->refs = 0;
+        drop(&v,id,0);
+        assert(!*slot(&v,id));
+    }
+    assert(v.node_count == 1 && *slot(&v,1) == &root);
+    free(v.nodes);
+}
+
 int main(void) {
+    check_node_cache();
     struct volume v = {0};
     struct inode root = {.key={1,1}};
-    v.nodes[1] = &root;
+    assert(!init_nodes(&v,&root));
     int fd = open("target/demo",O_RDONLY|O_DIRECTORY);
     assert(!fs_open_reference_v1(fd,1,&v.core,&v.request));
     close(fd);
@@ -68,6 +97,12 @@ int main(void) {
     struct fuse_entry_out entry;
     memcpy(&entry,response.data,sizeof entry);
     assert(entry.nodeid==2 && entry.attr.size==23);
+    struct inode *cached = *slot(&v,2);
+    cached->key.generation = entry.generation + 1;
+    uint64_t previous_request = v.request.request_id;
+    send_request(se,FUSE_LOOKUP,1,"hello.txt",10,ESTALE);
+    assert(cached->refs == 1 && v.request.request_id == previous_request + 2);
+    cached->key.generation = entry.generation;
     struct fuse_open_in op = {.flags=O_WRONLY};
     send_request(se,FUSE_OPEN,2,&op,sizeof op,EROFS);
     op.flags=O_RDONLY;
@@ -95,6 +130,10 @@ int main(void) {
     send_request(se,FUSE_READDIRPLUS,1,&rd,sizeof rd,0);
     assert(response.header.len==sizeof response.header && (*slot(&v,2))->refs==1);
     rd.size=512;
+    cached->key.generation = entry.generation + 1;
+    send_request(se,FUSE_READDIRPLUS,1,&rd,sizeof rd,ESTALE);
+    assert(cached->refs == 1);
+    cached->key.generation = entry.generation;
     reject_reply=1;
     send_request(se,FUSE_READDIRPLUS,1,&rd,sizeof rd,0);
     assert((*slot(&v,2))->refs==1);
@@ -109,9 +148,11 @@ int main(void) {
     rel.fh=out.fh;
     send_request(se,FUSE_RELEASEDIR,1,&rel,sizeof rel,0);
     drop(&v,2,2);
+    assert(v.node_count == 1);
     fuse_session_destroy(se);
     fuse_opt_free_args(&args);
     uint64_t seq;
     assert(!fs_barrier_v1(v.core,next(&v),&seq) && !fs_close_v1(&v.core));
-    puts("libfuse3 protocol OK");
+    free(v.nodes);
+    puts("libfuse3 protocol, generation checks and 100,000 cached nodes OK");
 }

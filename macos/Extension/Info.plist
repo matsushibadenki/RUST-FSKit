@@ -27,6 +27,11 @@
 		</dict>
 		<key>FSMediaTypes</key>
 		<dict/>
+		<key>FSCheckOptionSyntax</key>
+		<dict>
+			<key>shortOptions</key>
+			<string>nq</string>
+		</dict>
 		<key>FSPersonalities</key>
 		<dict>
 			<key>RustFSKit</key>
@@ -42,7 +47,7 @@
 		<key>FSShortName</key>
 		<string>rustfs</string>
 		<key>FSSupportsBlockResources</key>
-		<false/>
+		<true/>
 		<key>FSSupportsGenericURLResources</key>
 		<false/>
 		<key>FSSupportsPathURLs</key>

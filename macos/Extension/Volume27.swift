@@ -244,10 +244,12 @@ final class Volume27: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler, FSV
   func createSymbolicLink(
     named name: FSFileName, in directory: FSItem, attributes: FSItem.SetAttributesRequest,
     linkContents: FSFileName, context: FSContext
-  ) async throws -> FSCreateSymlinkResult { throw POSIXError(.EROFS) }
+  ) async throws -> FSCreateSymlinkResult { throw unsupportedLinkCreation }
   func createLink(to item: FSItem, named name: FSFileName, in directory: FSItem, context: FSContext)
     async throws -> FSCreateLinkResult
-  { throw POSIXError(.EROFS) }
+  { throw unsupportedLinkCreation }
+
+  var unsupportedLinkCreation: POSIXError { POSIXError(core.writable ? .ENOTSUP : .EROFS) }
   func removeItem(
     _ item: FSItem, named name: FSFileName, from directory: FSItem, context: FSContext
   ) async throws -> FSRemoveItemResult {

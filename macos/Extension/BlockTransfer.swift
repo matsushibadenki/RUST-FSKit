@@ -1,14 +1,22 @@
 import FSKit
 import Foundation
 
-// A process-wide lease prevents two sessions in this extension from using the
-// same resource. Keep the resource strongly held until the OS unloads it.
+// Keep the resource strongly held until the OS unloads it. The BSD name also
+// stays reserved if the OS reuses it for another IOMedia while we're draining.
 final class BlockMedium {
-  private static let lock = NSLock()
-  private static var leased: [String: BlockMedium] = [:]
+  private enum Key: Hashable {
+    case bsd(String)
+    case whole(UInt64)
+  }
 
-  let identity: String
+  private static let lock = NSLock()
+  private static var leased: [Key: BlockMedium] = [:]
+  private static let containerSeed = UUID().uuid
+
+  private let keys: [Key]
+  private let observation: WholeMediaObservation?
   let geometry: fs_block_geometry
+  let containerID: UUID
   let resource: FSBlockDeviceResource?
   let isLive: () -> Bool
   let read: (UInt64, UnsafeMutableRawBufferPointer) throws -> Void
@@ -16,13 +24,37 @@ final class BlockMedium {
   init(
     identity: String, geometry: fs_block_geometry, isLive: @escaping () -> Bool,
     read: @escaping (UInt64, UnsafeMutableRawBufferPointer) throws -> Void,
-    resource: FSBlockDeviceResource? = nil
+    resource: FSBlockDeviceResource? = nil, observation: WholeMediaObservation? = nil
   ) {
-    self.identity = identity
+    keys = [.bsd(identity)] + (observation.map { [.whole($0.wholeID)] } ?? [])
+    self.observation = observation
     self.geometry = geometry
+    containerID = observation.map { Self.identifier(for: $0.mediaID) } ?? UUID()
     self.isLive = isLive
     self.read = read
     self.resource = resource
+  }
+
+  private static func identifier(for registryID: UInt64) -> UUID {
+    // FAT16 has no container UUID. Keep probe and load consistent for this
+    // IOMedia within the lifetime of this extension.
+    var token = containerSeed
+    var id = registryID.bigEndian
+    withUnsafeBytes(of: &id) { idBytes in
+      withUnsafeMutableBytes(of: &token) { uuid in
+        uuid[7] = idBytes[0]  // Leave the UUID version and variant bytes untouched.
+        uuid[9..<16].copyBytes(from: idBytes[1..<8])
+      }
+    }
+    return UUID(uuid: token)
+  }
+
+  func inspect(cancelled: @escaping () -> Bool = { false }) throws {
+    try checkForUse()
+    try withBlockReader(self, cancelled: cancelled) { read, context in
+      fs_fat16_inspect_v1(geometry, read, context)
+    }
+    try checkForUse()
   }
 
   convenience init(_ resource: FSBlockDeviceResource) throws {
@@ -49,44 +81,73 @@ final class BlockMedium {
         let base = offset & ~(alignment - 1)
         let end = (offset + UInt64(dst.count) + alignment - 1) & ~(alignment - 1)
         let count = Int(end - base)
-        if offset == base, count == dst.count {
-          let n = try resource.read(into: dst, startingAt: Int64(base), length: count)
+        try withUnsafeTemporaryAllocation(byteCount: count, alignment: Int(alignment)) { buffer in
+          let n = try resource.read(into: buffer, startingAt: Int64(base), length: count)
           guard n == count else { throw POSIXError(.EIO) }
-        } else {
-          try withUnsafeTemporaryAllocation(byteCount: count, alignment: Int(alignment)) { buffer in
-            let n = try resource.read(into: buffer, startingAt: Int64(base), length: count)
-            guard n == count else { throw POSIXError(.EIO) }
-            let delta = Int(offset - base)
-            dst.copyMemory(from: UnsafeRawBufferPointer(rebasing: buffer[delta..<delta + dst.count]))
-          }
+          let delta = Int(offset - base)
+          dst.copyMemory(from: UnsafeRawBufferPointer(rebasing: buffer[delta..<delta + dst.count]))
         }
       },
-      resource: resource)
+      resource: resource, observation: try WholeMediaObservation(bsdName: resource.bsdName))
+  }
+
+  func checkForUse() throws {
+    guard isLive() else { throw POSIXError(.ENXIO) }
+    try observation?.revalidate()
   }
 
   func acquire() throws {
+    try checkForUse()
     Self.lock.lock()
     defer { Self.lock.unlock() }
-    guard isLive() else { throw POSIXError(.ENXIO) }
-    guard Self.leased[identity] == nil else { throw POSIXError(.EBUSY) }
-    Self.leased[identity] = self
+    guard keys.allSatisfy({ Self.leased[$0] == nil }) else { throw POSIXError(.EBUSY) }
+    for key in keys { Self.leased[key] = self }
   }
 
   func release() {
     Self.lock.lock()
     defer { Self.lock.unlock() }
-    if Self.leased[identity] === self { Self.leased.removeValue(forKey: identity) }
+    for key in keys where Self.leased[key] === self {
+      Self.leased.removeValue(forKey: key)
+    }
   }
 }
 
-private let readBlock: fs_block_read = { context, offset, data, length in
-  guard let context else { return 1 }
-  let medium = Unmanaged<BlockMedium>.fromOpaque(context).takeUnretainedValue()
-  do {
-    guard medium.isLive() else { return 1 }
-    try medium.read(offset, UnsafeMutableRawBufferPointer(start: data, count: length))
-    return 0
-  } catch { return 1 }
+private final class BlockReader {
+  let medium: BlockMedium
+  let cancelled: () -> Bool
+  var error: Error?
+
+  init(_ medium: BlockMedium, cancelled: @escaping () -> Bool) {
+    self.medium = medium
+    self.cancelled = cancelled
+  }
+}
+
+private func withBlockReader(
+  _ medium: BlockMedium, cancelled: @escaping () -> Bool = { false },
+  _ operation: (fs_block_read, UnsafeMutableRawPointer) -> Int32
+) throws {
+  let reader = BlockReader(medium, cancelled: cancelled)
+  let status = withExtendedLifetime(reader) {
+    operation(
+      { context, offset, data, length in
+        guard let context else { return 1 }
+        let reader = Unmanaged<BlockReader>.fromOpaque(context).takeUnretainedValue()
+        do {
+          guard !reader.cancelled() else { throw POSIXError(.ECANCELED) }
+          guard reader.medium.isLive() else { throw POSIXError(.ENXIO) }
+          try reader.medium.read(offset, UnsafeMutableRawBufferPointer(start: data, count: length))
+          return 0
+        } catch {
+          reader.error = error
+          return 1
+        }
+      }, Unmanaged.passUnretained(reader).toOpaque())
+  }
+  if let error = reader.error { throw error }
+  guard !cancelled() else { throw POSIXError(.ECANCELED) }
+  try check(status)
 }
 
 private final class ExtentReply {
@@ -96,32 +157,43 @@ private final class ExtentReply {
 
 // Calls run on the owning volume's worker, including completion and unload.
 final class BlockTransfer {
-  let medium: BlockMedium
-  let volumeID = UUID()
+  private(set) var medium: BlockMedium?
+  let geometry: fs_block_geometry
+  let volumeID: UUID
+  let instanceID = UUID()
   private var handle: OpaquePointer?
   private(set) var fileCount: UInt32 = 0
 
   init(_ medium: BlockMedium, testingKernelRead: Bool = false) throws {
-    // FSKit doesn't expose a device-wide exclusive acquisition API. Keep
-    // production mappings disabled until external quiescence is established.
+    // An IOMedia observation does not keep the bytes immutable for cached maps.
     guard !testingKernelRead || medium.resource == nil else { throw POSIXError(.ENOTSUP) }
     self.medium = medium
+    geometry = medium.geometry
+    volumeID = medium.containerID
     try medium.acquire()
     do {
       var uuid = volumeID.uuid
-      var session = UUID().uuid
+      var session = instanceID.uuid
       let (hi, lo) = withUnsafeBytes(of: &session) {
         ($0.loadUnaligned(as: UInt64.self), $0.loadUnaligned(fromByteOffset: 8, as: UInt64.self))
       }
       try withUnsafeBytes(of: &uuid) {
-        try check(
+        let mediumID = $0.bindMemory(to: UInt8.self).baseAddress
+        try withBlockReader(medium) { read, context in
           fs_offload_open_v1(
-            medium.geometry, $0.bindMemory(to: UInt8.self).baseAddress, hi, lo,
-            testingKernelRead ? 1 : 0, readBlock, Unmanaged.passUnretained(medium).toOpaque(),
-            &handle, &fileCount))
+            medium.geometry, mediumID, hi, lo, testingKernelRead ? 1 : 0, read, context,
+            &handle, &fileCount)
+        }
       }
+      try medium.checkForUse()
     } catch {
-      medium.release()
+      if handle != nil {
+        // Metadata was parsed but no map or item has been published.
+        try beginDraining()
+        try finishAfterOSUnload()
+      } else {
+        medium.release()
+      }
       throw error
     }
   }
@@ -132,24 +204,38 @@ final class BlockTransfer {
     return file
   }
 
-  func requireLive() throws {
-    guard handle != nil else { throw POSIXError(.ESTALE) }
-    guard medium.isLive() else {
+  @discardableResult
+  func requireLive() throws -> BlockMedium {
+    guard handle != nil, let medium else { throw POSIXError(.ESTALE) }
+    do {
+      try medium.checkForUse()
+    } catch {
       try beginDraining()
-      throw POSIXError(.ENXIO)
+      throw error
     }
+    return medium
   }
 
   func read(_ node: fs_node, offset: UInt64, into buffer: UnsafeMutableRawBufferPointer)
     throws -> Int
   {
-    try requireLive()
+    let medium = try requireLive()
     var count = 0
-    try check(
+    try withBlockReader(medium) { read, context in
       fs_offload_read_v1(
         handle, node, offset, buffer.bindMemory(to: UInt8.self).baseAddress, buffer.count,
-        readBlock, Unmanaged.passUnretained(medium).toOpaque(), &count))
+        read, context, &count)
+    }
+    try requireLive()
     return count
+  }
+
+  func verify(cancelled: @escaping () -> Bool) throws {
+    let medium = try requireLive()
+    try withBlockReader(medium, cancelled: cancelled) { read, context in
+      fs_offload_verify_v1(handle, read, context)
+    }
+    try requireLive()
   }
 
   // The callback's Boolean describes room for another extent, so false still
@@ -158,31 +244,35 @@ final class BlockTransfer {
     _ node: fs_node, operation: UInt64, offset: Int64, length: Int,
     pack: @escaping (UInt64, UInt64, UInt32) -> Bool
   ) throws -> fs_map_progress {
-    try requireLive()
+    let medium = try requireLive()
     guard length > 0 else { throw POSIXError(.EINVAL) }
-    let reply = ExtentReply { logical, physical, count in
-      pack(logical, physical, count) ? 1 : 2
+    let reply = ExtentReply { [medium] logical, physical, count in
+      guard medium.isLive() else { return 0 }
+      return pack(logical, physical, count) ? 1 : 2
     }
     var result = fs_map_progress()
-    try withExtendedLifetime(reply) {
-      try check(
-        fs_offload_map_v1(
-          handle, node, operation, offset, UInt64(length),
-          { context, logical, physical, count in
-            guard let context else { return 0 }
-            return Unmanaged<ExtentReply>.fromOpaque(context).takeUnretainedValue()
-              .put(logical, physical, count)
-          }, Unmanaged.passUnretained(reply).toOpaque(), &result))
+    let status = withExtendedLifetime(reply) {
+      fs_offload_map_v1(
+        handle, node, operation, offset, UInt64(length),
+        { context, logical, physical, count in
+          guard let context else { return 0 }
+          return Unmanaged<ExtentReply>.fromOpaque(context).takeUnretainedValue()
+            .put(logical, physical, count)
+        }, Unmanaged.passUnretained(reply).toOpaque(), &result)
     }
+    try requireLive()
+    try check(status)
     return result
   }
 
   func complete(_ node: fs_node, operation: UInt64, offset: Int64, length: Int, status: Int32)
     throws -> UInt32
   {
+    guard handle != nil else { throw POSIXError(.ESTALE) }
     guard length >= 0 else { throw POSIXError(.EINVAL) }
     var result: UInt32 = 0
-    try check(fs_offload_complete_v1(handle, node, operation, offset, UInt64(length), status, &result))
+    try check(
+      fs_offload_complete_v1(handle, node, operation, offset, UInt64(length), status, &result))
     return result
   }
 
@@ -196,7 +286,8 @@ final class BlockTransfer {
   func finishAfterOSUnload() throws -> UInt64 {
     var abandoned: UInt64 = 0
     try check(fs_offload_finish_v1(&handle, &abandoned))
-    medium.release()
+    medium?.release()
+    medium = nil
     return abandoned
   }
 }

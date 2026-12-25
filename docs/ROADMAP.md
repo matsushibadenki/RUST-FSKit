@@ -9,6 +9,7 @@
 | P0 | 🟠 [Next] | 移植元FUSEのリポジトリ・版・ライセンス・依存関係・保存形式・権限モデルを確定し、比較用データと操作列を採取 |
 | P1 | 🟢 [Done] | Rust共通コア、C ABI、SQLite読取、CLI、FSKitのプロセス内試験、Linux low-level APIの要求・応答試験 |
 | P1 | 🟢 [Done] | Linuxのreaddirplusで属性を一括取得。ページの再開、パックできなかった項目・返信失敗時の参照解放、読み取り専用セッション異常時の排他解除を検証 |
+| P1 | 🟢 [Done] | FSKitとlibfuse3でキャッシュ中のノード世代の衝突を拒否。Linuxのinode表を項目数に応じて拡張 |
 | P1 | 🟠 [Next] | 選定した形式の読取バックエンド、旧版とのバイト比較、要求の期限と取消処理の拡充 |
 | P1 | ⭕️ [Pending] | A02・A03の旧実装との照合、A07・A10の実機権限と障害試験、A11の24時間負荷 |
 | P2 | 🟢 [Done] | 参照ボリュームを停止中にCLIから編集可能。作成、範囲書き込み、サイズ変更、名前変更・置換、削除、同期、WAL復旧を検証 |
@@ -18,14 +19,29 @@
 | P2 | 🟢 [Done] | Rust ABI 1.4の拡張属性をFSKit・libfuse3へ接続。Linux実マウントで、バイナリ値、作成・置換・削除、再マウント後の保持を確認 |
 | P2 | 🟢 [Done] | atime・mtimeのナノ秒精度の変更と、Linuxの不変な子IDによる列挙再開を実装。Linuxの実マウントで再マウント後の時刻と、並行更新後も無関係な項目に重複・欠落がないことを検証 |
 | P2 | 🟢 [Done] | LinuxでA06のプロセス強制終了試験を1,000回実行し、全回で正しい状態への復旧を確認 |
+| P2 | 🟢 [Done] | FSKitで未対応のリンク作成を読み書きマウント中は `ENOTSUP`、読み取り専用時は `EROFS` で拒否 |
 | P2 | 🟠 [Next] | FSKit権限付きの署名環境と専用の電源断試験環境を用意し、P2の実機受入試験を進める |
 | P2 | ⭕️ [Pending] | 署名済みFSKitでの実マウント、Finder保存と[拡張属性](FSKit-Xattr-Verification.md)、隔離媒体での物理電源断、未実施のA04–A07。既定のマウントは読み取り専用 |
 | P3 | 🟢 [Done] | 直接読取用の物理・論理範囲と割当の検証、分割マップ、完了待ち、重複完了と媒体切断時の参照管理をRustに実装。合成データで12試験に合格 |
 | P3 | 🟢 [Done] | 評価用FAT16イメージの割当を読み取り、所有者と範囲を検証してRustの直接読取セッションへ接続 |
-| P3 | 🟠 [Next] | FSKitのブロック媒体を排他保持し、検証済みの割当をpackerと完了コールバックへ接続。移植元の形式が確定したらその形式の割当パーサーを実装 |
-| P3 | ⭕️ [Pending] | 実媒体での直接転送・切断を含むA08、通常I/Oとの性能比較。検証が終わるまで直接転送は無効 |
+| P3 | 🟢 [Done] | 評価用FSKitアダプターの読み取り専用packerと完了コールバックをRustへ接続。拡張プロセス内の媒体の排他保持とアンロード時の解放を実装・模擬検証 |
+| P3 | 🟢 [Done] | 公開IOKitから媒体全体の書き込み可否と照合用の登録IDを取得。判定不能や差し替えを拒否し、同一媒体の別パーティションも拡張内で排他保持。完了通知の型警告を解消 |
+| P3 | 🟢 [Done] | FSKitのブロック媒体認識・ロード・読み取り専用検査を、評価用FAT16の共通Rustバリデーターへ接続。使い捨てイメージで誤認識と破損の拒否を確認 |
+| P3 | 🟠 [Next] | 移植元の形式を確定し、その形式の割当・名前空間の読み取りを接続 |
+| P3 | ⭕️ [Pending] | 署名済みFSKitによるブロック媒体の認識・検査・実マウント、OS全体での書き込み排他、直接転送・切断を含むA08、通常I/Oとの性能比較。実媒体の直接転送は無効 |
 | P3 | 🔴 [Later] | 遠隔バックエンド向けの版付きキャッシュとA09 |
+| P4 | 🟢 [Done] | macOSホストに起動セッション内でのマウント状態復元と、署名権限・拡張登録・有効化の案内を追加。復元判定を開発試験で確認 |
 | P4 | 🔴 [Later] | Tauri 2管理アプリ、macOS 26互換、署名・公証・配布、更新・復旧 |
+
+### レビュー反映
+
+FSKitとlibfuse3は、OSからの後続要求で使われるIDに、別世代のエントリーを上書きしない。衝突時は新しく取得したRust側の参照を返し、既存の参照を保持する。Linuxのinode表は64バケットから始まり、項目数に応じて拡張する。 [FSKitのキャッシュ](../macos/Extension/Core.swift) · [Linuxのキャッシュ](../crates/adapter-fuse3/main.c) · [libfuseのinodeと世代](https://libfuse.github.io/doxygen/structfuse__entry__param.html)
+
+ホストはFSKitが返したマウント先を保存し、起動セッションID、VFSのファイルシステムID、形式、マウント元が現在のマウントと一致した場合にメニューを復元する。起動セッションIDを取得できない環境では、実行中のホストでのみマウントを追跡する。Finder表示と取り出しの直前にも照合する。署名不足、拡張の未登録、拡張の無効化の案内は英語・日本語・簡体字中国語に対応する。署名済みホストでの再起動から取り出しまでの確認はA01に含める。 [ホストの復元処理](../macos/Host/MountRecord.swift) · [AppleのマウントAPI](https://developer.apple.com/documentation/fskit/fsclient/mountsinglevolume%28resource%3Abundleid%3Aoptions%3Acompletionhandler%3A%29)
+
+2026年12月24日、`make test-mac` と未署名の `make mac-build` が成功した。復元試験では同じマウントの記録を受理し、取り外し済み、同じパスにある別媒体、別の起動セッションの記録を拒否した。Linuxでは10万件のinode保持と解放、世代衝突時のLOOKUP・READDIRPLUSの拒否、`make linux-mount-test` の実マウント回帰を確認した。短縮版のSIGKILL回帰試験も20回すべて通過した。 [復元試験](../tests/MountRecordTest.swift) · [Linuxのプロトコル試験](../tests/fuse.c)
+
+並列読取を検討する際は、通常I/Oの連続・ランダム読みと大量項目の列挙を計測し、inode表の探索、キュー待ち、SQLiteの読取を区別する。移植元が確定した段階で、フォーマット間で共通に必要となる読み取り処理と、A02・A03の比較用データ作成ツールの範囲を決める。
 
 ## 検証記録
 
@@ -71,14 +87,51 @@
 | 分割マップ | SDKの長さ上限を越える領域を分割。同じ操作IDの続きは受理済みの範囲を再送せず、満杯のpackerに対して完了待ちを誤って増やさない |
 | 完了と切断 | ID 0の照会で完了待ちを作らず、成功・失敗・部分範囲、完了の重複、別媒体・別セッション・旧世代を区別。切断後は新規マップを拒み、OS停止確認まで残る参照を保持する |
 
-この結果はソフトウェアで再現したA08の検証範囲を示す。実際の `FSBlockDeviceResource`、`FSExtentPacker`、OSによる切断・完了通知との結合、および性能測定は未実施。SQLite参照ボリュームは通常I/Oを継続する。P2の署名済みmacOS実機試験と物理電源断試験も保留。 [P3試験コード](../crates/fs-core/tests/offload.rs) · [Appleのブロックマップと完了通知](https://developer.apple.com/documentation/fskit/fsvolume/kerneloffloadediohandler)
+この結果はソフトウェアで再現したA08の検証範囲を示す。SQLite参照ボリュームは通常I/Oを継続する。実媒体を使うA08、P2の署名済みmacOS実機試験と物理電源断試験は保留。 [P3試験コード](../crates/fs-core/tests/offload.rs) · [Appleのブロックマップと完了通知](https://developer.apple.com/documentation/fskit/fsvolume/kerneloffloadediohandler)
 
 ### FAT16イメージの割当検証
 
-移植元の保存形式は未指定のため、公開仕様のあるFAT16を評価用に選んだ。入力は先頭がFAT起動セクタで、ルート直下に通常ファイルを置いた読み取り専用イメージ。パーティション表の解釈、サブディレクトリ、名前空間の公開は対象外。 [Microsoft FAT仕様](https://www.pcjs.org/documents/papers/microsoft/MS_FAT_OVERVIEW_103-2000-12-06.pdf)
+移植元の保存形式は未指定のため、公開仕様のあるFAT16を評価用に選んだ。入力は先頭がFAT起動セクタで、ルート直下に通常ファイルを置いた読み取り専用イメージ。パーティション表の解釈とサブディレクトリは評価対象外。 [Microsoft FAT仕様](https://www.pcjs.org/documents/papers/microsoft/MS_FAT_OVERVIEW_103-2000-12-06.pdf)
 
 起動セクタの幾何情報、FATの複製、ルート項目、クラスタの所有関係を読んで `MediumLayout` を生成する。異なるファイルによるクラスタの共有、循環、未参照の割当やFATの不一致があればイメージを拒否する。空ファイル、クラスタを使い切らないEOF、媒体の物理ブロック境界と合わないファイルには直接読取用の割当を生成しない。実行時の排他保持と割当の固定は媒体アダプターが担う。 [実装](../crates/backend-fat16/src/lib.rs)
 
 2026年12月21日、macOS 27.3（arm64）とLinux Docker（aarch64）で割当試験が各9件合格。断片化したファイルを1エクステントずつ取得し、再構成したバイト列、EOFを越える要求の拒否、重複完了を照合した。切断とOS停止通知を模擬し、媒体を解放できる時点も検証した。macOSでは `make test-mac` でC ABI・Swift結合試験、Linuxでは `make linux-mount-test` でSQLite参照ボリュームのFUSE実マウント回帰試験が合格した。 [試験コード](../crates/backend-fat16/tests/allocation.rs)
 
 macOS標準の `newfs_msdos` が作成した32 MiBのFAT16イメージでも、幾何情報、FATの複製、空のルートディレクトリを読み取れた。Linuxでは `mkfs.fat`（dosfstools 4.2）が作成した別の32 MiBイメージに `mcopy` で2ファイルを書き込み、6,144 Bのファイルで物理範囲から復元したバイト列と `mcopy` の読み取り結果が一致した。4,095 Bのファイルには通常I/Oが選ばれた。外部ツール照合の1試験は `cargo test --locked -p backend-fat16 -- --ignored` で再実行できる。 [外部ツール照合試験](../crates/backend-fat16/tests/allocation.rs)
+
+### FSKitの割当・完了コールバック
+
+評価用アダプターは、`FSBlockDeviceResource` の容量とブロックサイズを使い、Rustで検証したFAT16の割当だけを `FSExtentPacker` の読み取り専用エクステントへ渡す。packerが追加不可を返した場合も直前のエクステントを受理済みとして扱う。割当と完了は同じワーカー上で処理し、完了待ちを一度だけ解消する。ファイルの末尾が整列しない場合はRustの通常読取を使用する。 [Swiftアダプター](../macos/Extension/BlockVolume27.swift) · [Rustとの接続](../crates/fs-ffi/src/offload.rs) · [AppleのFSExtentPacker](https://developer.apple.com/documentation/fskit/fsextentpacker)
+
+リソースは同一BSD名または同じ全体媒体のIOKit登録IDにつき、拡張プロセス内で1セッションだけが保持する。取り消しやアンマウント後に新規マップを止め、アンロード時に媒体参照と未完了の操作を解放する。マウント済みのボリュームではアンマウント通知を確認するまで参照を保持する。実媒体の直接転送は無効。 [媒体保持の実装](../macos/Extension/BlockTransfer.swift)
+
+2026年12月21日、macOS 27.3 / Xcode 27.3の `make test-mac` で、合成FAT16媒体とpackerの代替コールバックを使うSwift・C ABI・Rust結合試験に合格。2,048 Bを1,024 Bずつ受け取り、順序と内容を照合した。完了ハンドラーへの重複通知、転送途中の切断、解放前の再取得拒否、アンロード時の未完了1件と媒体参照の解放、同名媒体の再取得までを再現した。 [結合試験](../tests/BlockTransferTest.swift)
+
+`make mac-build` で署名を無効にしたアプリとFSKit拡張のビルドが成功した。`make linux-mount-test` でSQLite参照ボリュームのFUSE実マウント回帰試験にも合格した。
+
+### 媒体全体の書き込み可否と完了通知
+
+| 公開インターフェース | 確認結果 |
+|---|---|
+| FSKit | `FSBlockDeviceResource.isWritable` は対象リソースの書き込み可否を示す。公開APIにはデバイスFDや、取得済みFDをFSKitへ引き渡して使う操作がない。 [FSBlockDeviceResource](https://developer.apple.com/documentation/fskit/fsblockdeviceresource) |
+| Disk Arbitration | `DADiskClaim` はディスクの調停を行う。公開実装ではデーモンがclaimと解放コールバックを管理しており、デバイスopenを排除する書き込みロックとしての契約は確認できなかった。 [DADiskClaim](https://developer.apple.com/documentation/diskarbitration/dadiskclaim(_:_:_:_:_:_:)) · [Apple公開実装](https://github.com/apple-oss-distributions/DiskArbitration/blob/main/diskarbitrationd/DARequest.c#L151-L249) |
+| BSDロックとIOStorage | 一般の `flock` は協調ロック。Apple公開の `IOMediaBSDClient` ではデバイスopen時の `O_EXLOCK` をIOStorageの排他アクセスに変換する。FSKitが保持するFDにこのフラグを指定する公開手段は確認できなかった。 [flock(2)](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/flock.2.html) · [Apple公開実装](https://github.com/apple-oss-distributions/IOStorageFamily/blob/main/IOMediaBSDClient.cpp#L874-L990) |
+| IOKit | 公開レジストリーの `IOMedia` の `Whole`、`Writable` と登録IDを照合できる。観測値からキャッシュ済みマップの寿命全体にわたる書き込み排他や、仮想媒体の背後にあるファイルの不変性は確定できない。 [IOKitの媒体プロパティ](https://developer.apple.com/library/archive/documentation/DeviceDrivers/Conceptual/IOKitFundamentals/Families_Ref/Families_Ref.html) |
+
+評価用ブロック経路は、BSD名に対応するIOMediaからサービスの親をたどり、中間層も含めて読み取り専用と報告される場合に限り開く。親が複数ある場合、必要な属性がない場合、最後のIOMediaが全体媒体でない場合は拒否する。割当の解析前後と読取・マップ時に再照合し、書き込み可能への変化や登録IDの変更を検出すると新規I/Oを止める。署名済み拡張からの実リソース取得、OS全体の書き込み排他、実媒体での直接転送と物理電源断は引き続き保留。 [観測と照合の実装](../macos/Extension/WholeMediaObservation.swift) · [媒体保持と再検査](../macos/Extension/BlockTransfer.swift)
+
+完了のObjective-CセレクターはSDKと同じ型で宣言し、成功時の `nil` をSwiftへ渡す前にステータス0へ変換する。エラー値も同じ境界で正規化する。開発試験はObjective-Cセレクターに成功・失敗・重複の通知を送り、未完了操作を一度だけ解放することを確認した。SwiftとObjective-Cの警告をエラー扱いにした `make test-mac` と未署名の `make mac-build` が成功。 [完了通知の実装](../macos/Extension/BlockCompletion.m) · [Appleの完了通知仕様](https://developer.apple.com/documentation/fskit/fsvolume/kerneloffloadediohandler/completeio(for:offset:length:status:flags:operationid:replyhandler:))
+
+2026年12月21日、macOS 27.3で `python3 tests/check_media_observation.py` を実行。ファイルシステムをマウントせずに64 MiBの使い捨てGPTイメージを接続し、読み取り専用時は全体とパーティションが同じ全体媒体IDに解決された。書き込み可能時は双方が拒否され、取り外し後は媒体を見つけられないことを確認した。合成したレジストリーを使う結合試験でも、読み取り専用スライスの背後にある書き込み可能な媒体、媒体差し替え、別パーティションからの二重取得を拒否した。 [実イメージ試験](../tests/check_media_observation.py) · [合成媒体試験](../tests/BlockTransferTest.swift)
+
+パーティションなしのイメージでは、全体のrawデバイスを `O_RDONLY | O_EXLOCK` で開いている間、別プロセスからのブロック・raw両ノードの読み取り用と書き込み用openはすべて `EBUSY` となり、閉じると再び成功した。通常の読み取りopenが先にある場合も排他openは `EBUSY` だった。GPTイメージでは取得自体が `EBUSY` となる試行があり、取得できた回ではパーティション側の読み取り・書き込み用openも拒否された。検証はFDの取得と解放だけで行った。この排他は読み取り用のopenにも影響し、FSKitに排他FDを引き渡す公開APIは確認できていない。 [デバイスopenの試験](../tests/check_media_observation.py)
+
+### FAT16ブロック媒体の認識と読み取り専用検査
+
+FSKitの `probeResource`、`loadResource`、`startCheck` が共通のRustバリデーターを使うようにした。起動セクタのジャンプと署名、BPBの幾何情報、クラスタ数によるFAT種別、FATの複製とクラスタ所有者、公開する短い名前を検査する。未対応の形式や構成は認識対象外とし、認識できる候補の割当破損やカタログの衝突はエラーで拒否する。ブロックリソースを受け付けるモジュール設定を有効にし、自動マウント用の媒体一致規則は追加していない。 [FSKitの認識処理](../macos/Extension/FileSystem.swift) · [Rustの検査処理](../crates/fs-ffi/src/offload.rs) · [Appleの媒体認識API](https://developer.apple.com/documentation/FSKit/FSUnaryFileSystemOperations/probeResource%28resource%3AreplyHandler%3A%29)
+
+検査タスクは現在ロード中のブロック媒体だけを再解析し、ロード時と異なるカタログ・割当、破損、修復やフォーマットの要求を拒否する。修復書き込みは実装していない。専用チェックのオプションは `-n` と `-q` に限定し、どちらも全メタデータを読み取り専用で検査する。直接転送は無効。 [読み取り専用検査](../macos/Extension/FileSystem.swift) · [Appleの媒体検査API](https://developer.apple.com/documentation/fskit/fsmanageableresourcemaintenanceoperations)
+
+2026年12月21日、macOS 27.3 / Xcode 27.3の `make test-mac` で標準の `newfs_msdos` を使った使い捨てイメージ10件を検証した。正常なFAT16は認識・ロード・検査に成功し、FAT12・FAT32・FAT16表記を付けたFAT12とMBRの模擬入力は認識対象外になった。対応範囲外のサブディレクトリ、FAT複製の不一致、クラスタ共有、大小文字を無視した名前の衝突、媒体容量を越えるBPBは拒否された。ロード後の破損と有効な名前変更も再検査で検出し、全イメージで検査の前後の内容が一致した。 [イメージ試験](../tests/check_fat16_recognition.py) · [Swift結合試験](../tests/BlockRecognitionTest.swift)
+
+未署名の拡張を含む `make mac-build` も成功した。この試験は正規のFSKitリソースと同じSwift・Rust処理を通常ファイルの読み取り専用アダプターから呼び出す。署名済みmacOS実機でのFSKitデーモンからの呼び出し、直接転送、物理電源断は保留。

@@ -4,3 +4,12 @@
 "File System Extensions…" = "File System Extensions…";
 "Quit RustFSKit" = "Quit RustFSKit";
 "Mount Read–Write (Experimental)…" = "Mount Read–Write (Experimental)…";
+"OK" = "OK";
+"Mount permission is missing" = "Mount permission is missing";
+"Use a build signed with the com.apple.developer.fskit.mount entitlement." = "Use a build signed with the com.apple.developer.fskit.mount entitlement.";
+"RustFSKit extension was not found" = "RustFSKit extension was not found";
+"Install a signed RustFSKit app that includes the file system extension." = "Install a signed RustFSKit app that includes the file system extension.";
+"RustFSKit extension is disabled" = "RustFSKit extension is disabled";
+"Enable RustFSKit in File System Extensions in System Settings." = "Enable RustFSKit in File System Extensions in System Settings.";
+"Mount could not be verified" = "Mount could not be verified";
+"Check Finder for the volume returned by macOS." = "Check Finder for the volume returned by macOS.";

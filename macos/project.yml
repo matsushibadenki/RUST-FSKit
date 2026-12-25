@@ -23,6 +23,7 @@ targets:
         CODE_SIGN_ENTITLEMENTS: Host/Host.entitlements
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_LSUIElement: YES
+        SWIFT_OBJC_BRIDGING_HEADER: Host/Bridge.h
         ENABLE_USER_SELECTED_FILES: readwrite
     dependencies:
       - target: RustFSModule
@@ -38,7 +39,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: $(RUSTFS_BUNDLE).module
         CODE_SIGN_ENTITLEMENTS: Extension/Module.entitlements
         INFOPLIST_FILE: Extension/Info.plist
-        SWIFT_OBJC_BRIDGING_HEADER: ../include/fs_core.h
+        SWIFT_OBJC_BRIDGING_HEADER: Extension/Bridge.h
         APPLICATION_EXTENSION_API_ONLY: YES
         SKIP_INSTALL: YES
         OTHER_LDFLAGS: ['$(inherited)', '$(SRCROOT)/../target/release/libfs_ffi.a']

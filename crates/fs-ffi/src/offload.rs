@@ -1,24 +1,26 @@
 use super::{Key, guard, output};
 use backend_fat16::{File, Image, parse_at};
 use fs_core::{
-    Error,
+    Error, Result,
     offload::{
         self, Completion, CompletionResult, CompletionStatus, MapAccess, MapRequest, MediumId,
         OperationKey, PackDecision, Session, SessionId,
     },
     routing::{Capabilities, Route},
 };
-use std::{ffi::c_void, io, ptr, slice};
+use std::{collections::HashSet, ffi::c_void, io, ptr, slice};
 
 pub struct Handle {
     session: Session,
     id: SessionId,
     medium: MediumId,
+    geometry: Geometry,
     files: Vec<File>,
     draining: bool,
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct Geometry {
     byte_len: u64,
     block_size: u64,
@@ -84,6 +86,67 @@ unsafe fn read(
     }
 }
 
+fn read_image(
+    geometry: Geometry,
+    medium: MediumId,
+    read_at: ReadAt,
+    context: *mut c_void,
+) -> Result<Image> {
+    let image = parse_at(
+        geometry.byte_len,
+        medium,
+        geometry.block_size,
+        geometry.physical_block_size,
+        |offset, buffer| unsafe { read(read_at, context, offset, buffer) },
+    )
+    .map_err(|err| match err {
+        backend_fat16::Error::Io(_) => Error::Io,
+        backend_fat16::Error::Unrecognized | backend_fat16::Error::UnsupportedFatType => {
+            Error::NoEntry
+        }
+        backend_fat16::Error::DirectoryUnsupported => Error::Unsupported,
+        _ => Error::Invalid,
+    })?;
+
+    // The FSKit evaluation volume exposes the on-disk short names as
+    // case-insensitive ASCII. Check that the same catalog can be published
+    // during inspection and load.
+    let mut names = HashSet::new();
+    for file in &image.files {
+        let name = file.short_name;
+        let base = name[..8].trim_ascii_end();
+        let extension = name[8..].trim_ascii_end();
+        if base.is_empty()
+            || name[base.len()..8].iter().any(|&byte| byte != b' ')
+            || name[8 + extension.len()..].iter().any(|&byte| byte != b' ')
+            || base
+                .iter()
+                .chain(extension)
+                .any(|byte| !(33..=126).contains(byte) || b"\"*+,./:;<=>?[\\]|".contains(byte))
+        {
+            return Err(Error::Unsupported);
+        }
+        if !names.insert(name.map(|byte| byte.to_ascii_uppercase())) {
+            return Err(Error::Invalid);
+        }
+    }
+    Ok(image)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fs_fat16_inspect_v1(
+    geometry: Geometry,
+    read_at: Option<ReadAt>,
+    context: *mut c_void,
+) -> i32 {
+    guard(|| {
+        let read_at = read_at.ok_or(Error::Invalid)?;
+        // The layout is discarded. There is no mount or persistent identity.
+        read_image(geometry, [1; 16], read_at, context)?;
+        Ok(())
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fs_offload_open_v1(
     geometry: Geometry,
@@ -104,19 +167,7 @@ pub unsafe extern "C" fn fs_offload_open_v1(
             if kernel_read > 1 || file_count.is_null() {
                 return Err(Error::Invalid);
             }
-            let Image { layout, files } = parse_at(
-                geometry.byte_len,
-                medium,
-                geometry.block_size,
-                geometry.physical_block_size,
-                |offset, buffer| read(read_at, context, offset, buffer),
-            )
-            .map_err(|err| match err {
-                backend_fat16::Error::Io(_) => Error::Io,
-                backend_fat16::Error::UnsupportedFatType
-                | backend_fat16::Error::DirectoryUnsupported => Error::Unsupported,
-                _ => Error::Invalid,
-            })?;
+            let Image { layout, files } = read_image(geometry, medium, read_at, context)?;
             let id = [session_hi, session_lo];
             let mut session = Session::new(id, layout, 65_536).map_err(error)?;
             let accepted = kernel_read == 1;
@@ -139,10 +190,31 @@ pub unsafe extern "C" fn fs_offload_open_v1(
                 session,
                 id,
                 medium,
+                geometry,
                 files,
                 draining: false,
             })))
         })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fs_offload_verify_v1(
+    handle: *mut Handle,
+    read_at: Option<ReadAt>,
+    context: *mut c_void,
+) -> i32 {
+    guard(|| {
+        let handle = unsafe { handle.as_ref() }.ok_or(Error::Invalid)?;
+        if handle.draining {
+            return Err(Error::Stale);
+        }
+        let read_at = read_at.ok_or(Error::Invalid)?;
+        let image = read_image(handle.geometry, handle.medium, read_at, context)?;
+        if image.files != handle.files {
+            return Err(Error::Stale);
+        }
+        Ok(())
     })
 }
 

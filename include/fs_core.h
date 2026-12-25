@@ -157,11 +157,16 @@ typedef struct {
 } fs_block_file;
 typedef struct { uint64_t next_offset, remaining; } fs_map_progress;
 typedef int32_t (*fs_block_read)(void *, uint64_t offset, uint8_t *dst, size_t len);
+/* Validate FAT16 metadata and the supported FSKit catalog without opening a
+ * session. FS_NOENT means unrecognized; discard the result on any error. */
+int32_t fs_fat16_inspect_v1(fs_block_geometry, fs_block_read, void *context);
 /* Return 0 if rejected, 1 if accepted with room, 2 if accepted into the last slot. */
 typedef uint32_t (*fs_pack_extent)(void *, uint64_t logical, uint64_t physical, uint32_t len);
 int32_t fs_offload_open_v1(fs_block_geometry, const uint8_t medium[16],
     uint64_t session_hi, uint64_t session_lo, uint32_t kernel_read,
     fs_block_read, void *context, fs_offload_session **out, uint32_t *file_count);
+/* Inspect again and reject a catalog or extent change on the loaded medium. */
+int32_t fs_offload_verify_v1(fs_offload_session *, fs_block_read, void *context);
 int32_t fs_offload_file_v1(fs_offload_session *, uint32_t index, fs_block_file *out);
 /* Normal reads are limited to 1 MiB per call and never extend beyond EOF. */
 int32_t fs_offload_read_v1(fs_offload_session *, fs_node, uint64_t offset,

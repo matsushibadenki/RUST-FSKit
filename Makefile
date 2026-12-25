@@ -10,10 +10,19 @@ test:
 
 test-mac: test
 	cc -std=c11 -Wall -Wextra -Werror -Iinclude tests/abi.c target/debug/libfs_ffi.a -o target/abi
-	xcrun swiftc -swift-version 5 -module-cache-path target/swift-cache -import-objc-header include/fs_core.h \
+	xcrun clang -O2 -fobjc-arc -Wall -Wextra -Werror -c macos/Extension/BlockCompletion.m -o target/block-completion.o
+	xcrun clang -fobjc-arc -Wall -Wextra -Werror -c tests/BlockCompletionTest.m -o target/block-completion-test.o
+	xcrun swiftc -warnings-as-errors -swift-version 5 -module-cache-path target/swift-cache -import-objc-header tests/MacBridge.h \
 	    macos/Extension/Core.swift macos/Extension/Volume27.swift macos/Extension/FileSystem.swift \
-	    tests/Bridge.swift target/debug/libfs_ffi.a -o target/bridge
+	    macos/Extension/WholeMediaObservation.swift macos/Extension/BlockTransfer.swift macos/Extension/BlockVolume27.swift \
+	    tests/Bridge.swift tests/BlockTransferTest.swift tests/WholeMediaTest.swift tests/BlockRecognitionTest.swift \
+	    target/block-completion.o target/block-completion-test.o target/debug/libfs_ffi.a -o target/bridge
 	python3 tests/check_mac.py
+	target/bridge --offload
+	python3 tests/check_fat16_recognition.py
+	xcrun swiftc -warnings-as-errors -swift-version 5 -module-cache-path target/swift-cache \
+	    -import-objc-header macos/Host/Bridge.h macos/Host/MountRecord.swift tests/MountRecordTest.swift -o target/host-state-test
+	target/host-state-test
 
 mac-project:
 	xcodegen generate --spec macos/project.yml

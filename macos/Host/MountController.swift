@@ -5,10 +5,11 @@ import Security
 @MainActor
 final class MountController: NSObject, NSApplicationDelegate, NSMenuDelegate {
   private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-  private var mounted: URL?
+  private var mounted: MountRecord?
   private var pending = false
   private let client = FSClient.shared
   private let moduleID = (Bundle.main.bundleIdentifier ?? "") + ".module"
+  private let mountPreference = "lastMount.v1"
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     item.button?.image = NSImage(
@@ -16,20 +17,36 @@ final class MountController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let menu = NSMenu()
     menu.delegate = self
     item.menu = menu
+    if let saved = UserDefaults.standard.data(forKey: mountPreference) {
+      remember(MountRecord.restore(saved, lookup: MountRecord.current))
+    }
     NSWorkspace.shared.notificationCenter.addObserver(
       self, selector: #selector(didUnmount(_:)),
       name: NSWorkspace.didUnmountNotification, object: nil)
   }
 
   @objc private func didUnmount(_ event: Notification) {
-    if let url = event.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL,
-      url.standardizedFileURL == mounted?.standardizedFileURL
-    {
-      mounted = nil
+    guard let url = event.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL,
+      url.standardizedFileURL.path == mounted?.path
+    else { return }
+    refreshMount()
+  }
+
+  private func remember(_ record: MountRecord?) {
+    mounted = record
+    if let data = record?.restorationData {
+      UserDefaults.standard.set(data, forKey: mountPreference)
+    } else {
+      UserDefaults.standard.removeObject(forKey: mountPreference)
     }
   }
 
+  private func refreshMount() {
+    if let mounted, !mounted.isCurrent(MountRecord.current) { remember(nil) }
+  }
+
   func menuNeedsUpdate(_ menu: NSMenu) {
+    refreshMount()
     menu.removeAllItems()
     func add(_ title: String, _ icon: String, _ action: Selector) {
       let command = menu.addItem(
@@ -54,30 +71,36 @@ final class MountController: NSObject, NSApplicationDelegate, NSMenuDelegate {
   @objc private func quit() { NSApp.terminate(nil) }
   @objc private func settings() { _ = client.openFileSystemExtensionsSettings() }
   @objc private func reveal() {
-    if let url = mounted { NSWorkspace.shared.open(url) }
+    refreshMount()
+    if let mounted { NSWorkspace.shared.open(mounted.url) }
   }
   @objc private func eject() {
-    guard let url = mounted else { return }
+    refreshMount()
+    guard let mounted else { return }
     do {
-      guard try url.resourceValues(forKeys: [.isVolumeKey]).isVolume == true else {
-        mounted = nil
-        throw POSIXError(.ESTALE)
-      }
-      try NSWorkspace.shared.unmountAndEjectDevice(at: url)
-      mounted = nil
+      try NSWorkspace.shared.unmountAndEjectDevice(at: mounted.url)
+      remember(nil)
     } catch { NSAlert(error: error).runModal() }
+  }
+
+  private func showMountIssue(_ title: String, _ detail: String, offerSettings: Bool = false) {
+    NSApp.activate(ignoringOtherApps: true)
+    let alert = NSAlert()
+    alert.messageText = NSLocalizedString(title, comment: "")
+    alert.informativeText = NSLocalizedString(detail, comment: "")
+    alert.addButton(withTitle: NSLocalizedString("OK", comment: ""))
+    if offerSettings {
+      alert.addButton(withTitle: NSLocalizedString("File System Extensions…", comment: ""))
+    }
+    if alert.runModal() == .alertSecondButtonReturn { settings() }
   }
 
   @objc private func selectVolume() { select(writable: false) }
   @objc private func selectWritableVolume() { select(writable: true) }
 
   private func select(writable: Bool) {
-    let panel = NSOpenPanel()
-    panel.canChooseDirectories = true
-    panel.canChooseFiles = false
-    panel.resolvesAliases = false
-    NSApp.activate(ignoringOtherApps: true)
-    guard panel.runModal() == .OK, let url = panel.url else { return }
+    refreshMount()
+    guard !pending, mounted == nil else { return }
     pending = true
     Task {
       defer { pending = false }
@@ -85,17 +108,44 @@ final class MountController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let task = SecTaskCreateFromSelf(nil),
           SecTaskCopyValueForEntitlement(task, "com.apple.developer.fskit.mount" as CFString, nil)
             as? Bool == true
-        else { throw POSIXError(.EPERM) }
-        let installed = try await client.installedExtensions
-        guard installed.contains(where: { $0.bundleIdentifier == moduleID && $0.isEnabled }) else {
-          settings()
+        else {
+          showMountIssue(
+            "Mount permission is missing",
+            "Use a build signed with the com.apple.developer.fskit.mount entitlement.")
           return
         }
+        let installed = try await client.installedExtensions
+        guard let fileSystem = installed.first(where: { $0.bundleIdentifier == moduleID }) else {
+          showMountIssue(
+            "RustFSKit extension was not found",
+            "Install a signed RustFSKit app that includes the file system extension.")
+          return
+        }
+        guard fileSystem.isEnabled else {
+          showMountIssue(
+            "RustFSKit extension is disabled",
+            "Enable RustFSKit in File System Extensions in System Settings.",
+            offerSettings: true)
+          return
+        }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.resolvesAliases = false
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK, let url = panel.url else { return }
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
         let resource = FSPathURLResource(url: url, writable: writable)
-        mounted = try await client.mountSingleVolume(
+        let mountURL = try await client.mountSingleVolume(
           resource: resource, bundleID: moduleID, options: [])
+        guard let record = MountRecord.current(at: mountURL) else {
+          showMountIssue(
+            "Mount could not be verified",
+            "Check Finder for the volume returned by macOS.")
+          return
+        }
+        remember(record)
         reveal()
       } catch { NSAlert(error: error).runModal() }
     }

@@ -50,11 +50,15 @@ final class Worker {
       }
       let work = { continuation.resume(with: Result { try body() }) }
       if control {
-        queue.async { work() }
+        submitControl(work)
       } else if !submit(bytes: bytes, work) {
         continuation.resume(throwing: POSIXError(.EBUSY))
       }
     }
+  }
+
+  func submitControl(_ work: @escaping () -> Void) {
+    queue.async { work() }
   }
 }
 
@@ -126,15 +130,23 @@ final class Core {
           handle, next(), parent.key, $0.bindMemory(to: UInt8.self).baseAddress, UInt32(name.count),
           &entry))
     }
-    return retain(entry)
+    return try retain(entry)
   }
 
-  private func retain(_ entry: fs_entry_v2) -> Item {
-    let id = entry.stat.node.id
-    let item = items[id] ?? Item(entry)
+  private func retain(_ entry: fs_entry_v2) throws -> Item {
+    let key = entry.stat.node
+    let item = items[key.id] ?? Item(entry)
+    do {
+      try item.validateIdentity(key)
+    } catch {
+      // Rust already retained the newly returned item. Leave the cached
+      // generation and its references intact.
+      try check(fs_forget_v1(handle, next(), key, 1))
+      throw error
+    }
     item.entry = entry
     item.references += 1
-    items[id] = item
+    items[key.id] = item
     return item
   }
 
@@ -163,7 +175,7 @@ final class Core {
           handle, next(), parent.key, bytes.bindMemory(to: UInt8.self).baseAddress,
           UInt32(bytes.count), kind, mode, &result))
     }
-    return retain(result)
+    return try retain(result)
   }
 
   func remove(_ parent: Item, name: Data, item: Item) throws {
@@ -244,6 +256,7 @@ final class Core {
 
   func release(_ item: Item) throws {
     guard item.references != 0 else { return }
+    _ = try self.item(item)
     try check(fs_forget_v1(handle, next(), item.key, item.references))
     item.references = 0
     items.removeValue(forKey: item.key.id)
@@ -415,11 +428,18 @@ extension fs_entry_v2 {
 
 final class Item: FSItem {
   var entry: fs_entry_v2
-  var key: fs_node { entry.stat.node }
+  let key: fs_node
   var references: UInt64 = 0
   var modes: FSVolume.OpenModes = []
   init(_ entry: fs_entry_v2) {
     self.entry = entry
+    key = entry.stat.node
     super.init()
+  }
+
+  func validateIdentity(_ node: fs_node) throws {
+    guard node.id == key.id, node.generation == key.generation else {
+      throw POSIXError(.ESTALE)
+    }
   }
 }

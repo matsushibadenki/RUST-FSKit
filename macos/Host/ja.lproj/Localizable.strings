@@ -4,3 +4,12 @@
 "File System Extensions…" = "ファイルシステム機能拡張…";
 "Quit RustFSKit" = "RustFSKitを終了";
 "Mount Read–Write (Experimental)…" = "読み書きでマウント（実験機能）…";
+"OK" = "OK";
+"Mount permission is missing" = "マウントの権限がありません";
+"Use a build signed with the com.apple.developer.fskit.mount entitlement." = "com.apple.developer.fskit.mount 権限を含む署名済みのビルドを使用してください。";
+"RustFSKit extension was not found" = "RustFSKitの機能拡張が見つかりません";
+"Install a signed RustFSKit app that includes the file system extension." = "ファイルシステム機能拡張を含む署名済みのRustFSKitをインストールしてください。";
+"RustFSKit extension is disabled" = "RustFSKitの機能拡張が無効になっています";
+"Enable RustFSKit in File System Extensions in System Settings." = "システム設定の「ファイルシステム機能拡張」でRustFSKitを有効にしてください。";
+"Mount could not be verified" = "マウント先を確認できませんでした";
+"Check Finder for the volume returned by macOS." = "Finderで対象のボリュームを確認してください。";

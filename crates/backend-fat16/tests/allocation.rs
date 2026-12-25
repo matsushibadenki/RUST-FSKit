@@ -213,7 +213,7 @@ fn invalid_geometry_cannot_publish_a_layout() {
     put16(&mut disk, 22, 16);
     assert!(matches!(image(&disk, 512), Err(Error::InvalidFat)));
     disk[511] = 0;
-    assert!(matches!(image(&disk, 512), Err(Error::InvalidGeometry)));
+    assert!(matches!(image(&disk, 512), Err(Error::Unrecognized)));
 }
 
 #[test]

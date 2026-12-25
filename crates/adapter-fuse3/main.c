@@ -13,7 +13,7 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 
-#define BUCKETS 4096
+#define INITIAL_BUCKETS 64
 #define MAX_READ (1U << 20)
 struct inode {
     fs_node key;
@@ -24,7 +24,8 @@ struct volume {
     fs_session *core;
     fs_request request;
     int writable;
-    struct inode *nodes[BUCKETS];
+    struct inode **nodes;
+    size_t buckets, node_count;
 };
 
 static int status(int code) {
@@ -38,8 +39,40 @@ static fs_request next(struct volume *v) {
     return v->request;
 }
 
+static size_t bucket(fuse_ino_t id, size_t buckets) {
+    return (id ^ (id >> 32)) & (buckets - 1);
+}
+
+static int init_nodes(struct volume *v, struct inode *root) {
+    v->nodes = calloc(INITIAL_BUCKETS,sizeof *v->nodes);
+    if (!v->nodes) return ENOMEM;
+    v->buckets = INITIAL_BUCKETS;
+    v->nodes[bucket(root->key.id,v->buckets)] = root;
+    v->node_count = 1;
+    return 0;
+}
+
+static int grow_nodes(struct volume *v) {
+    if (v->buckets > SIZE_MAX / sizeof *v->nodes / 2) return ENOMEM;
+    size_t buckets = v->buckets * 2;
+    struct inode **nodes = calloc(buckets,sizeof *nodes);
+    if (!nodes) return ENOMEM;
+    for (size_t i=0; i<v->buckets; i++) {
+        for (struct inode *n=v->nodes[i], *next_node; n; n=next_node) {
+            next_node = n->next;
+            size_t index = bucket(n->key.id,buckets);
+            n->next = nodes[index];
+            nodes[index] = n;
+        }
+    }
+    free(v->nodes);
+    v->nodes = nodes;
+    v->buckets = buckets;
+    return 0;
+}
+
 static struct inode **slot(struct volume *v, fuse_ino_t id) {
-    struct inode **p = &v->nodes[id % BUCKETS];
+    struct inode **p = &v->nodes[bucket(id,v->buckets)];
     while (*p && (*p)->key.id != id) p = &(*p)->next;
     return p;
 }
@@ -76,7 +109,11 @@ static void drop(struct volume *v, fuse_ino_t id, uint64_t count) {
     if (!n || id == FUSE_ROOT_ID || count > n->refs) return;
     if (count && fs_forget_v1(v->core,next(v),n->key,count)) return;
     n->refs -= count;
-    if (!n->opens && !n->refs) { *p = n->next; free(n); }
+    if (!n->opens && !n->refs) {
+        *p = n->next;
+        free(n);
+        v->node_count--;
+    }
 }
 static void forget(fuse_req_t req, fuse_ino_t id, uint64_t count) {
     drop(fuse_req_userdata(req),id,count);
@@ -90,12 +127,25 @@ static void forget_many(fuse_req_t req, size_t count, struct fuse_forget_data *b
 // The core already owns one lookup reference for this entry.
 static int register_lookup(struct volume *v, fs_node key) {
     struct inode **p = slot(v,key.id);
-    if (!*p) {
-        *p = calloc(1,sizeof **p);
-        if (!*p) return ENOMEM;
-        (*p)->key = key;
+    if (*p) {
+        // Later FUSE requests carry only the node ID. A live slot must
+        // continue to address the same generation until release and forget.
+        if ((*p)->key.generation != key.generation) return ESTALE;
+        if ((*p)->refs == UINT64_MAX) return EOVERFLOW;
+        (*p)->refs++;
+        return 0;
     }
-    (*p)->refs++;
+    if (v->node_count == v->buckets) {
+        int error = grow_nodes(v);
+        if (error) return error;
+        p = slot(v,key.id);
+    }
+    struct inode *n = calloc(1,sizeof *n);
+    if (!n) return ENOMEM;
+    n->key = key;
+    n->refs = 1;
+    *p = n;
+    v->node_count++;
     return 0;
 }
 
@@ -556,11 +606,11 @@ int main(int argc, char **argv) {
     int fd = open(source_arg,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
     if (fd < 0) { perror("open"); return 1; }
     struct volume v = {.writable=writable};
+    struct inode root = {.key={FUSE_ROOT_ID,1}};
+    if (init_nodes(&v,&root)) { close(fd); errno=ENOMEM; perror("inode cache"); return 1; }
     int rc = fs_open_reference_v1(fd,!writable,&v.core,&v.request);
     close(fd);
-    if (rc) { errno=status(rc); perror("volume"); return 1; }
-    struct inode root = {.key={1,1}};
-    v.nodes[1] = &root;
+    if (rc) { free(v.nodes); errno=status(rc); perror("volume"); return 1; }
     char *options[] = {argv[0],writable ? "-orw,nodev,nosuid,noexec,noatime,default_permissions"
         : "-oro,nodev,nosuid,noexec,noatime,default_permissions",NULL};
     struct fuse_args args = FUSE_ARGS_INIT(2,options);
@@ -578,13 +628,14 @@ int main(int argc, char **argv) {
     if (session) fuse_session_destroy(session);
     fuse_opt_free_args(&args);
     // FUSE can omit FORGET on unmount.
-    for (size_t i=0;i<BUCKETS;i++) {
+    for (size_t i=0;i<v.buckets;i++) {
         for (struct inode *p=v.nodes[i], *q; p; p=q) {
             q=p->next;
             if (p->refs && fs_forget_v1(v.core,next(&v),p->key,p->refs)) result=1;
             if (p != &root) free(p);
         }
     }
+    free(v.nodes);
     uint64_t seq;
     rc = fs_barrier_v1(v.core,next(&v),&seq);
     if (!rc) rc = fs_close_v1(&v.core);

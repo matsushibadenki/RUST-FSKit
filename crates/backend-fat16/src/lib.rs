@@ -23,6 +23,7 @@ const DIR_ENTRY_SIZE: usize = 32;
 #[derive(Debug)]
 pub enum Error {
     Io(io::Error),
+    Unrecognized,
     InvalidGeometry,
     UnsupportedFatType,
     InvalidFat,
@@ -47,7 +48,7 @@ impl From<offload::Error> for Error {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct File {
     /// Stable within this immutable image. The ID is derived from the root slot.
     pub node: Node,
@@ -57,7 +58,7 @@ pub struct File {
     runs: Vec<FileRun>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Eq, PartialEq)]
 struct FileRun {
     logical_start: u64,
     physical_start: u64,
@@ -116,6 +117,12 @@ struct Geometry {
 
 impl Geometry {
     fn from_boot(boot: &[u8; 512], source_size: u64) -> Result<Self, Error> {
+        // The 55 AA trailer is also used by partition tables and other formats.
+        // FAT's boot jump and BPB structure are required; its OEM/type labels
+        // alone do not identify the format.
+        if boot[510..] != [0x55, 0xaa] || !matches!(boot[..3], [0xeb, _, 0x90] | [0xe9, _, _]) {
+            return Err(Error::Unrecognized);
+        }
         let sector = u64::from(word(boot, 11));
         let cluster_sectors = u64::from(boot[13]);
         let reserved_sectors = u64::from(word(boot, 14));
@@ -125,8 +132,10 @@ impl Geometry {
         let long_total = u64::from(dword(boot, 32));
         let fat_sectors = u64::from(word(boot, 22));
         let media_descriptor = boot[21];
-        if boot[510..] != [0x55, 0xaa]
-            || !matches!(sector, 512 | 1024 | 2048 | 4096)
+        if boot[11..64].iter().all(|&value| value == 0) || root_size == 0 || fat_sectors == 0 {
+            return Err(Error::UnsupportedFatType);
+        }
+        if !matches!(sector, 512 | 1024 | 2048 | 4096)
             || !cluster_sectors.is_power_of_two()
             || sector * cluster_sectors > 32 * 1024
             || reserved_sectors == 0
@@ -136,10 +145,6 @@ impl Geometry {
         {
             return Err(Error::InvalidGeometry);
         }
-        if root_size == 0 || fat_sectors == 0 {
-            return Err(Error::UnsupportedFatType);
-        }
-
         // All BPB fields above are at most 32 bits and the sector is bounded.
         let total_sectors = short_total.max(long_total);
         let fat_start = reserved_sectors * sector;
