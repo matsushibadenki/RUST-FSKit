@@ -146,6 +146,22 @@ static void forget_many(fuse_req_t req, size_t count, struct fuse_forget_data *b
     fuse_reply_none(req);
 }
 
+static int allocate_inode(struct volume *v, struct inode **inode) {
+    if (v->node_count == v->buckets) {
+        int error = grow_nodes(v);
+        if (error) return error;
+    }
+    *inode = calloc(1,sizeof **inode);
+    return *inode ? 0 : ENOMEM;
+}
+
+static void insert_inode(struct volume *v, struct inode *inode, fs_node key) {
+    inode->key = key;
+    inode->refs = 1;
+    *slot(v,key.id) = inode;
+    v->node_count++;
+}
+
 // The core already owns one lookup reference for this entry.
 static int register_lookup(struct volume *v, fs_node key) {
     struct inode **p = slot(v,key.id);
@@ -157,17 +173,10 @@ static int register_lookup(struct volume *v, fs_node key) {
         (*p)->refs++;
         return 0;
     }
-    if (v->node_count == v->buckets) {
-        int error = grow_nodes(v);
-        if (error) return error;
-        p = slot(v,key.id);
-    }
-    struct inode *n = calloc(1,sizeof *n);
-    if (!n) return ENOMEM;
-    n->key = key;
-    n->refs = 1;
-    *p = n;
-    v->node_count++;
+    struct inode *n;
+    int error = allocate_inode(v,&n);
+    if (error) return error;
+    insert_inode(v,n,key);
     return 0;
 }
 
@@ -239,7 +248,8 @@ static int open_regular(struct volume *v, fs_node node, struct fuse_file_info *f
     if (rc) return status(rc);
     if (fi->flags & O_TRUNC) {
         fs_entry_v2 entry;
-        rc = fs_set_v2(v->core,next(v),node,FS_SET_SIZE,0,0,(fs_time_v1){0},(fs_time_v1){0},&entry);
+        rc = fs_set_v3(v->core,next(v),node,fi->fh,FS_SET_SIZE,0,0,
+                       (fs_time_v1){0},(fs_time_v1){0},&entry);
         if (rc) fs_release_file_v1(v->core,next(v),node,fi->fh);
     }
     return status(rc);
@@ -520,37 +530,47 @@ static void create_entry(fuse_req_t req, fuse_ino_t id, const char *name, mode_t
     struct inode *parent = get(req,id);
     if (!parent) return;
     if (!v->writable) { fuse_reply_err(req,EROFS); return; }
-    if (fi) {
-        unsigned access = access_mode(fi->flags);
-        unsigned required = (access & 1 ? 0400 : 0) | (access & 2 ? 0200 : 0);
-        if (!access || (mode & required) != required) { fuse_reply_err(req,EACCES); return; }
-    }
+    unsigned access = fi ? access_mode(fi->flags) : 0;
+    if (fi && !access) { fuse_reply_err(req,EINVAL); return; }
+    // Allocate before committing a new name, so ENOMEM leaves no entry behind.
+    struct inode *inode;
+    int error = allocate_inode(v,&inode);
+    if (error) { fuse_reply_err(req,error); return; }
     fs_entry_v2 entry;
-    int rc = fs_create_v2(v->core,next(v),parent->key,(const uint8_t *)name,strlen(name),
-                          fi ? 1 : 2,mode,&entry);
-    if (rc) { fuse_reply_err(req,status(rc)); return; }
-    fs_node key = entry.entry.stat.node;
-    int error = register_lookup(v,key);
-    if (error) {
-        fs_forget_v1(v->core,next(v),key,1);
-        fuse_reply_err(req,error);
+    int rc;
+    if (fi) {
+        fs_opened_entry_v1 opened;
+        rc = fs_create_open_v1(v->core,next(v),parent->key,(const uint8_t *)name,strlen(name),
+                               mode,access,&opened);
+        entry = opened.entry;
+        fi->fh = opened.fh;
+    } else {
+        rc = fs_create_v2(v->core,next(v),parent->key,(const uint8_t *)name,strlen(name),2,mode,&entry);
+    }
+    if (rc) {
+        free(inode);
+        fuse_reply_err(req,status(rc));
         return;
     }
+    fs_node key = entry.entry.stat.node;
+    if (*slot(v,key.id)) {
+        if (fi) fs_release_file_v1(v->core,next(v),key,fi->fh);
+        fs_forget_v1(v->core,next(v),key,1);
+        free(inode);
+        fuse_reply_err(req,ESTALE);
+        return;
+    }
+    insert_inode(v,inode,key);
     struct fuse_entry_param reply = entry_reply(v,&entry);
     if (!fi) {
         if (fuse_reply_entry(req,&reply) < 0) drop(v,key.id,1);
         return;
     }
-    // The file already starts at length zero.
-    rc = fs_open_file_v1(v->core,next(v),key,access_mode(fi->flags),&fi->fh);
-    if (rc) {
-        drop(v,key.id,1);
-        fuse_reply_err(req,status(rc));
-    } else if (fuse_reply_create(req,&reply,fi) < 0) {
+    if (fuse_reply_create(req,&reply,fi) < 0) {
         fs_release_file_v1(v->core,next(v),key,fi->fh);
         drop(v,key.id,1);
     } else {
-        (*slot(v,key.id))->opens++;
+        inode->opens++;
     }
 }
 static void create_file(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode,
@@ -585,7 +605,6 @@ static void rename_cb(fuse_req_t req, fuse_ino_t from, const char *src,
 }
 
 static void setattr_cb(fuse_req_t req, fuse_ino_t id, struct stat *st, int mask, struct fuse_file_info *fi) {
-    (void)fi;
     struct volume *v = fuse_req_userdata(req);
     struct inode *file = get(req,id);
     if (!file) return;
@@ -611,7 +630,8 @@ static void setattr_cb(fuse_req_t req, fuse_ino_t id, struct stat *st, int mask,
     if (bits & FS_SET_ATIME) accessed = (fs_time_v1){st->st_atim.tv_sec,st->st_atim.tv_nsec};
     if (bits & FS_SET_MTIME) modified = (fs_time_v1){st->st_mtim.tv_sec,st->st_mtim.tv_nsec};
     fs_entry_v2 result;
-    int rc = fs_set_v2(v->core,next(v),file->key,bits,st->st_size,st->st_mode,accessed,modified,&result);
+    uint64_t fh = (bits & FS_SET_SIZE) && fi ? fi->fh : 0;
+    int rc = fs_set_v3(v->core,next(v),file->key,fh,bits,st->st_size,st->st_mode,accessed,modified,&result);
     if (rc) { fuse_reply_err(req,status(rc)); return; }
     struct stat reply = attributes(v,&result);
     fuse_reply_attr(req,&reply,0);
@@ -785,7 +805,7 @@ int main(int argc, char **argv) {
             index += 2;
         } else break;
     }
-    if (argc-index != 2 || argv[index][0] == '-' || (version >> 16) != 1 || (version & 0xffff) < 7) {
+    if (argc-index != 2 || argv[index][0] == '-' || (version >> 16) != 1 || (version & 0xffff) < 8) {
         fprintf(stderr,"rustfs [--experimental-write] [--request-timeout-ms MILLISECONDS] SOURCE MOUNTPOINT\n");
         return 2;
     }

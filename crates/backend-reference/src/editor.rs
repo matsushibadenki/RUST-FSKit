@@ -328,15 +328,27 @@ impl Editor {
         if file.mode & access.mode() != access.mode() {
             return Err(Error::Denied.into());
         }
+        let next = self.next_handle.checked_add(1).ok_or(Error::TooLarge)?;
+        let count = self.open_counts.get(&node).copied().unwrap_or(0);
+        let count = count.checked_add(1).ok_or(Error::TooLarge)?;
+        Ok(self.record_open(node, access, next, count))
+    }
+
+    fn record_open(
+        &mut self,
+        node: Node,
+        access: FileAccess,
+        next: u64,
+        count: usize,
+    ) -> FileHandle {
         let id = self.next_handle;
-        self.next_handle = id.checked_add(1).ok_or(Error::TooLarge)?;
-        let count = self.open_counts.entry(node).or_default();
-        *count = count.checked_add(1).ok_or(Error::TooLarge)?;
+        self.next_handle = next;
+        self.open_counts.insert(node, count);
         self.handles.insert(id, OpenFile { node, access });
-        Ok(FileHandle {
+        FileHandle {
             identity: self.identity.clone(),
             id,
-        })
+        }
     }
 
     fn opened(&self, handle: &FileHandle) -> Result<OpenFile> {
@@ -389,12 +401,13 @@ impl Editor {
     }
 
     pub fn truncate_file(&mut self, handle: &FileHandle, size: u64) -> Result<()> {
-        let opened = self.opened(handle)?;
-        if opened.access == FileAccess::Read {
-            return Err(Error::Denied.into());
-        }
-        end_offset(size, 0)?;
-        self.edit(|db, _| truncate_node(db, node_stat(db, opened.node, true)?, size))
+        self.set_file(
+            handle,
+            AttributeChanges {
+                size: Some(size),
+                ..AttributeChanges::default()
+            },
+        )
     }
 
     pub fn close_file(&mut self, handle: &FileHandle) -> Result<()> {
@@ -441,6 +454,21 @@ impl Editor {
             Ok(true)
         })?;
         created.ok_or(Error::Io.into())
+    }
+
+    /// Create a regular file and grant access to the creating open instance.
+    /// The stored mode applies to subsequent opens.
+    pub fn create_open_at(
+        &mut self,
+        parent: Node,
+        name: &[u8],
+        mode: u32,
+        access: FileAccess,
+    ) -> Result<(Entry, FileHandle)> {
+        let next = self.next_handle.checked_add(1).ok_or(Error::TooLarge)?;
+        let entry = self.create_at(parent, name, Kind::File, mode)?;
+        let handle = self.record_open(entry.stat.node, access, next, 1);
+        Ok((entry, handle))
     }
 
     /// Detach the entry and defer reclamation until the adapter drops its refs.
@@ -518,6 +546,24 @@ impl Editor {
     }
 
     pub fn set_node(&mut self, node: Node, change: AttributeChanges) -> Result<()> {
+        self.set_attributes(node, change, false)
+    }
+
+    /// Apply attributes through an open file, using its granted access for truncation.
+    pub fn set_file(&mut self, handle: &FileHandle, change: AttributeChanges) -> Result<()> {
+        let opened = self.opened(handle)?;
+        if change.size.is_some() && opened.access == FileAccess::Read {
+            return Err(Error::Denied.into());
+        }
+        self.set_attributes(opened.node, change, true)
+    }
+
+    fn set_attributes(
+        &mut self,
+        node: Node,
+        change: AttributeChanges,
+        via_open: bool,
+    ) -> Result<()> {
         if let Some(n) = change.size {
             end_offset(n, 0)?;
         }
@@ -525,7 +571,9 @@ impl Editor {
             let stat = node_stat(db, node, true)?;
             let mut changed = false;
             if let Some(n) = change.size {
-                writable_file(stat)?;
+                if !via_open {
+                    writable_file(stat)?;
+                }
                 changed = truncate_node(db, stat, n)?;
             }
             if change.mode.is_some() || change.atime.is_some() || change.mtime.is_some() {

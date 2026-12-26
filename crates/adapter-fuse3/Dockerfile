@@ -7,6 +7,7 @@ RUN cc -std=c11 -Wall -Wextra -Werror -pthread -Iinclude crates/adapter-fuse3/ma
 RUN cc -DRUSTFS_TEST_READ_PAUSE -std=c11 -Wall -Wextra -Werror -pthread -Iinclude crates/adapter-fuse3/main.c target/debug/libfs_ffi.a $(pkg-config --cflags --libs fuse3) -ldl -lm -o target/rustfs-read-control
 RUN cc -D_GNU_SOURCE -std=c11 -Wall -Wextra -Werror -Iinclude tests/abi.c target/debug/libfs_ffi.a -ldl -lpthread -lm -o target/abi && target/debug/backend-reference demo target/demo && target/abi target/demo
 RUN cc -std=c11 -Wall -Wextra -Werror -pthread -Iinclude tests/fuse.c target/debug/libfs_ffi.a $(pkg-config --cflags --libs fuse3) -ldl -lm -o target/fuse-test && target/fuse-test
+RUN target/abi target/demo --write
 
 
 # Separate executable whose rename transaction can pause for an external SIGKILL.

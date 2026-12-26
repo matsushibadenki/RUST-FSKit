@@ -28,6 +28,7 @@ impl Running {
         )
     }
 
+    #[track_caller]
     fn wait_until(&mut self, mut condition: impl FnMut() -> bool) {
         let limit = Instant::now() + Duration::from_secs(30);
         while !condition() {
@@ -135,14 +136,16 @@ fn cancelled_bulk_commands_roll_back_or_remove_staging_and_unlock() {
     fs::create_dir(&output_parent).unwrap();
     create_demo(&left).unwrap();
     create_demo(&right).unwrap();
-    // Spill uncommitted SQLite pages and generate more output than a pipe can hold.
-    const FILES: usize = 6_000;
-    const TIMEOUT: Duration = Duration::from_secs(8);
+    // Many names fill the diff pipe. The large file spills uncommitted WAL
+    // pages well before its import finishes, even when visited last.
+    const FILES: usize = 1_024;
+    const TIMEOUT: Duration = Duration::from_secs(12);
     let milliseconds = TIMEOUT.as_millis().to_string();
     let suffix = "x".repeat(170);
     for i in 0..FILES {
-        fs::write(source.join(format!("{i:06}-{suffix}")), [0x51; 4096]).unwrap();
+        fs::write(source.join(format!("{i:06}-{suffix}")), [0x51; 512]).unwrap();
     }
+    fs::write(source.join("bulk"), vec![0x51; 16 << 20]).unwrap();
 
     let original = fs::read(left.join("volume.sqlite")).unwrap();
     let capture = OsStr::new("capture");

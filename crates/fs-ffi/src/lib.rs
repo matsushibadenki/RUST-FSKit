@@ -133,7 +133,7 @@ unsafe fn output<T>(p: *mut T, f: impl FnOnce() -> Result<T>) -> Result<()> {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn fs_abi_version() -> u32 {
-    0x10007
+    0x10008
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fs_probe_volume_id_v1(fd: i32, id: *mut [u8; 16]) -> i32 {

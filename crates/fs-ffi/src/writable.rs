@@ -162,6 +162,34 @@ record_call!(fs_create_v1,Record,(parent:Key,p:*const u8,len:u32,raw:u32,mode:u3
 record_call!(fs_create_v2,RecordV2,(parent:Key,p:*const u8,len:u32,raw:u32,mode:u32),s,
     Ok(create(s,parent.into(),name(p,len)?,kind(raw)?,mode)?.into()));
 
+fn file_access(access: u32) -> Result<FileAccess> {
+    match access {
+        1 => Ok(FileAccess::Read),
+        2 => Ok(FileAccess::Write),
+        3 => Ok(FileAccess::ReadWrite),
+        _ => Err(Error::Invalid),
+    }
+}
+
+#[repr(C)]
+pub struct OpenedEntry {
+    entry: RecordV2,
+    fh: u64,
+}
+
+record_call!(fs_create_open_v1,OpenedEntry,(parent:Key,p:*const u8,len:u32,mode:u32,access:u32),s,{
+    let writer = s.backend_mut().writer()?;
+    let (entry, file) = writer.editor
+        .create_open_at(parent.into(), name(p,len)?, mode, file_access(access)?)
+        .map_err(edit_error)?;
+    let node = entry.stat.node;
+    let fh = file.id();
+    writer.files.insert(fh, (node, file));
+    s.invalidate_sync();
+    s.retain(node)?;
+    Ok(OpenedEntry { entry: entry.into(), fh })
+});
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fs_remove_v1(
     handle: *mut Handle,
@@ -227,7 +255,7 @@ pub unsafe extern "C" fn fs_rename_v1(
 }
 
 record_call!(fs_open_file_v1,u64,(key:Key,access:u32),s,{
-    let mode=match access { 1=>FileAccess::Read,2=>FileAccess::Write,3=>FileAccess::ReadWrite,_=>return Err(Error::Invalid) };
+    let mode=file_access(access)?;
     let node=key.into();
     let retained=s.has_lookup(node);
     let writer=s.backend_mut().writer()?;
@@ -342,12 +370,17 @@ record_call!(fs_write_v1,Record,(key:Key,fh:u64,offset:u64,src:*const u8,len:u32
 record_call!(fs_write_v2,RecordV2,(key:Key,fh:u64,offset:u64,src:*const u8,len:u32),s,
     Ok(write(s,key.into(),fh,offset,write_data(src,len)?)?.into()));
 
-fn set_attributes(s: &mut Core, node: Node, change: AttributeChanges) -> Result<Entry> {
-    s.backend_mut()
-        .writer()?
-        .editor
-        .set_node(node, change)
-        .map_err(edit_error)?;
+fn set_attributes(s: &mut Core, node: Node, fh: u64, change: AttributeChanges) -> Result<Entry> {
+    let writer = s.backend_mut().writer()?;
+    if fh == 0 {
+        writer.editor.set_node(node, change).map_err(edit_error)?;
+    } else {
+        let (stored, file) = writer.files.get(&fh).ok_or(Error::Stale)?;
+        if *stored != node {
+            return Err(Error::Stale);
+        }
+        writer.editor.set_file(file, change).map_err(edit_error)?;
+    }
     s.invalidate_sync();
     Ok(Entry {
         stat: s.stat(node)?,
@@ -357,7 +390,7 @@ fn set_attributes(s: &mut Core, node: Node, change: AttributeChanges) -> Result<
 record_call!(fs_set_v1,Record,(key:Key,flags:u32,size:u64,mode:u32),s,{
     if flags & !3 != 0 { return Err(Error::Unsupported); }
     let change=AttributeChanges{size:(flags&1!=0).then_some(size),mode:(flags&2!=0).then_some(mode),..AttributeChanges::default()};
-    Ok(set_attributes(s,key.into(),change)?.into())
+    Ok(set_attributes(s,key.into(),0,change)?.into())
 });
 
 #[derive(Clone, Copy)]
@@ -385,13 +418,29 @@ impl Time {
     }
 }
 
+fn attribute_changes(
+    flags: u32,
+    size: u64,
+    mode: u32,
+    atime: Time,
+    mtime: Time,
+) -> Result<AttributeChanges> {
+    if flags & !63 != 0 {
+        return Err(Error::Unsupported);
+    }
+    Ok(AttributeChanges {
+        size: (flags & 1 != 0).then_some(size),
+        mode: (flags & 2 != 0).then_some(mode),
+        atime: atime.select((flags >> 2) & 3)?,
+        mtime: mtime.select((flags >> 4) & 3)?,
+    })
+}
+
 record_call!(fs_set_v2,RecordV2,(key:Key,flags:u32,size:u64,mode:u32,atime:Time,mtime:Time),s,{
-    if flags & !63 != 0 { return Err(Error::Unsupported); }
-    let change=AttributeChanges{
-        size:(flags&1!=0).then_some(size), mode:(flags&2!=0).then_some(mode),
-        atime:atime.select((flags>>2)&3)?, mtime:mtime.select((flags>>4)&3)?,
-    };
-    Ok(set_attributes(s,key.into(),change)?.into())
+    Ok(set_attributes(s,key.into(),0,attribute_changes(flags,size,mode,atime,mtime)?)?.into())
+});
+record_call!(fs_set_v3,RecordV2,(key:Key,fh:u64,flags:u32,size:u64,mode:u32,atime:Time,mtime:Time),s,{
+    Ok(set_attributes(s,key.into(),fh,attribute_changes(flags,size,mode,atime,mtime)?)?.into())
 });
 
 #[repr(C)]

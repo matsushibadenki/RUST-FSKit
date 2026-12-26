@@ -17,4 +17,5 @@ with tempfile.TemporaryDirectory() as tmp:
     writable = Path(tmp) / "Writable"
     subprocess.run([cli, "demo", writable], check=True)
     subprocess.run(["target/bridge", writable, "--write"], check=True)
+    subprocess.run(["target/abi", writable, "--write"], check=True)
     assert subprocess.check_output([cli, "cat", writable, "hello.txt"]) == b"replace"

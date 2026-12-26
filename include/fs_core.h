@@ -1,5 +1,5 @@
 /* /include/fs_core.h
- * ABI 1.7. Writable open is an explicit opt-in (read_only == 0).
+ * ABI 1.8. Writable open is an explicit opt-in (read_only == 0).
  * Pointers are borrowed for one call, not retained. Zero means success.
  * Status is portable; convert to the target platform's errno in its adapter.
  * On failure scalar/record outputs are zero. Discard buffer contents.
@@ -170,6 +170,17 @@ int32_t fs_get_xattr_controlled_v1(fs_session *, fs_request, fs_node, uint32_t n
     fs_read_control_v1);
 int32_t fs_list_xattrs_controlled_v1(fs_session *, fs_request, fs_node, uint32_t ns,
     uint8_t *dst, uint32_t capacity, uint32_t *out_count, fs_read_control_v1);
+
+/* ABI 1.8. Create a new regular file and transfer one lookup reference and
+ * one open handle. Access (1=read, 2=write, 3=both) applies to the creating
+ * handle. The stored mode is checked on subsequent opens. */
+typedef struct { fs_entry_v2 entry; uint64_t fh; } fs_opened_entry_v1;
+int32_t fs_create_open_v1(fs_session *, fs_request, fs_node parent, const uint8_t *name,
+    uint32_t len, uint32_t mode, uint32_t access, fs_opened_entry_v1 *out);
+/* A nonzero fh must match the node. Size changes require write access on that
+ * handle even if the stored mode has changed. With fh=0, use v2 semantics. */
+int32_t fs_set_v3(fs_session *, fs_request, fs_node, uint64_t fh, uint32_t flags,
+    uint64_t size, uint32_t mode, fs_time_v1 atime, fs_time_v1 mtime, fs_entry_v2 *out);
 
 /* Separate FSKit offload interface. Serialize all calls for a handle.
  * Callbacks are synchronous, never retained, and must not reenter the handle.

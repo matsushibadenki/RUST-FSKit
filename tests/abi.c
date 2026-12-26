@@ -14,10 +14,76 @@ static int32_t stop(void *context) {
     return --stop->remaining ? FS_OK : stop->status;
 }
 
+static void check_writable_descriptors(int fd) {
+    fs_session *s = NULL;
+    fs_request r;
+    fs_node root = {1,1};
+    fs_time_v1 unchanged = {0};
+    const uint8_t name[] = "private-descriptor";
+    fs_opened_entry_v1 opened;
+    assert(fs_open_reference_v1(fd,0,&s,&r) == FS_OK);
+    r.request_id++;
+    assert(fs_create_open_v1(s,r,root,name,sizeof name-1,0,0,&opened) == FS_INVALID);
+    assert(!opened.fh && !opened.entry.entry.stat.node.id);
+    r.request_id++;
+    assert(fs_create_open_v1(s,r,root,name,sizeof name-1,0,3,&opened) == FS_OK);
+    fs_node node = opened.entry.entry.stat.node;
+    uint64_t fh = opened.fh, denied = 0, seq;
+    fs_entry_v2 entry;
+    assert(fh && opened.entry.entry.stat.mode == 0);
+    r.request_id++;
+    assert(fs_create_open_v1(s,r,root,name,sizeof name-1,0600,3,&opened) == FS_EXISTS);
+    assert(!opened.fh && !opened.entry.entry.stat.node.id);
+    r.request_id++;
+    assert(fs_open_file_v1(s,r,node,1,&denied) == FS_DENIED && !denied);
+    r.request_id++;
+    assert(fs_write_v2(s,r,node,fh,0,(const uint8_t *)"abc",3,&entry) == FS_OK);
+    r.request_id++;
+    assert(fs_set_v3(s,r,root,fh,FS_SET_SIZE,2,0,unchanged,unchanged,&entry) == FS_STALE);
+    r.request_id++;
+    assert(fs_set_v2(s,r,node,FS_SET_SIZE,2,0,unchanged,unchanged,&entry) == FS_DENIED);
+    r.request_id++;
+    assert(fs_set_v3(s,r,node,fh,FS_SET_SIZE | FS_SET_MODE,1,0400,unchanged,unchanged,&entry) == FS_OK);
+    assert(entry.entry.stat.size == 1 && entry.entry.stat.mode == 0400);
+    uint64_t read_only;
+    r.request_id++;
+    assert(fs_open_file_v1(s,r,node,1,&read_only) == FS_OK);
+    r.request_id++;
+    assert(fs_set_v3(s,r,node,read_only,FS_SET_SIZE,0,0,unchanged,unchanged,&entry) == FS_DENIED);
+    r.request_id++;
+    assert(fs_remove_v1(s,r,root,name,sizeof name-1,1,node) == FS_OK);
+    r.request_id++;
+    assert(fs_set_v3(s,r,node,fh,FS_SET_SIZE,3,0,unchanged,unchanged,&entry) == FS_OK);
+    uint8_t bytes[3];
+    uint32_t count;
+    r.request_id++;
+    assert(fs_read_file_v1(s,r,node,read_only,0,bytes,sizeof bytes,&count) == FS_OK);
+    assert(count == sizeof bytes && !memcmp(bytes,"a\0\0",3));
+    r.request_id++;
+    assert(fs_release_file_v1(s,r,node,fh) == FS_OK);
+    r.request_id++;
+    assert(fs_set_v3(s,r,node,fh,FS_SET_SIZE,0,0,unchanged,unchanged,&entry) == FS_STALE);
+    r.request_id++;
+    assert(fs_release_file_v1(s,r,node,read_only) == FS_OK);
+    r.request_id++;
+    assert(fs_forget_v1(s,r,node,1) == FS_OK);
+    r.request_id++;
+    assert(fs_stat_controlled_v1(s,r,node,&entry,(fs_read_control_v1){0}) == FS_STALE);
+    r.request_id++;
+    assert(fs_barrier_v1(s,r,&seq) == FS_OK && fs_close_v1(&s) == FS_OK);
+    puts("C ABI descriptor create, truncate permissions and reclamation OK");
+}
+
 int main(int argc, char **argv) {
-    assert(argc == 2 && fs_abi_version() == 0x10007);
+    assert((argc == 2 || argc == 3) && fs_abi_version() == 0x10008);
     int fd = open(argv[1], O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     assert(fd >= 0);
+    if (argc == 3) {
+        assert(!strcmp(argv[2], "--write"));
+        check_writable_descriptors(fd);
+        close(fd);
+        return 0;
+    }
     fs_session *s = NULL, *second = NULL;
     fs_request r, other;
 

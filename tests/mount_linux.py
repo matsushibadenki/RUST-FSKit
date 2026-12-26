@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import subprocess
 import tempfile
+from threading import Barrier
 import time
 
 
@@ -175,6 +176,53 @@ def concurrent_directory_smoke(directory):
         os.close(fd)
 
 
+def descriptor_smoke(directory):
+    directory.mkdir()
+    original = directory / "private"
+    renamed = directory.with_name("renamed")
+    fd = os.open(original, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o000)
+    try:
+        assert os.fstat(fd).st_mode & 0o777 == 0
+        expect_errno(errno.EACCES, os.open, original, os.O_RDONLY)
+        assert os.write(fd, b"before truncate") == 15
+        directory.rename(renamed)
+        old_path = renamed / original.name
+        old_path.unlink()
+        save(old_path, b"new inode")
+        assert os.fstat(fd).st_nlink == 0
+        assert os.fstat(fd).st_ino != old_path.stat().st_ino
+        os.ftruncate(fd, 3)
+        os.ftruncate(fd, 8)
+        assert os.pread(fd, 8, 0) == b"bef" + b"\0" * 5
+        assert old_path.read_bytes() == b"new inode"
+    finally:
+        os.close(fd)
+
+    path = renamed / "chmod-after-open"
+    save(path, b"abcdef")
+    with path.open("r+b", buffering=0) as opened:
+        path.chmod(0o400)
+        expect_errno(errno.EACCES, os.truncate, path, 1)
+        opened.truncate(2)
+        opened.truncate(6)
+    assert path.read_bytes() == b"ab" + b"\0" * 4
+
+    path = renamed / "exclusive"
+    start = Barrier(2, timeout=10)
+
+    def try_create(content):
+        start.wait()
+        try:
+            save(path, content)
+        except FileExistsError:
+            return None
+        return content
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        winners = [value for value in pool.map(try_create, (b"first", b"second")) if value]
+    assert len(winners) == 1 and path.read_bytes() == winners[0]
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="rustfskit-p2-") as tmp:
         root = Path(tmp)
@@ -233,6 +281,7 @@ def main():
             timestamp_path = mountpoint / "timestamps"
             expected_times = timestamp_smoke(timestamp_path)
             concurrent_directory_smoke(mountpoint / "concurrent")
+            descriptor_smoke(mountpoint / "descriptor")
             directory = mountpoint / "workspace"
             directory.mkdir()
             current, pending = directory / "document", directory / "pending"
@@ -296,6 +345,7 @@ def main():
             assert os.listxattr(directory) == []
             eject()
             mount(writable=False)
+            assert (mountpoint / "renamed" / "chmod-after-open").read_bytes() == b"ab" + b"\0" * 4
             times = timestamp_path.stat()
             assert (times.st_atime_ns, times.st_mtime_ns) == expected_times
             expect_errno(errno.EROFS, os.utime, timestamp_path, (0, 0))
@@ -312,6 +362,7 @@ def main():
             assert data == b"durable replacement"
             print("Kernel FUSE save, replacement, retained handle, persistent xattrs and two SIGKILL recoveries OK")
             print("Kernel FUSE nanosecond times and concurrent directory resume OK")
+            print("Kernel FUSE exclusive create, retained descriptor and truncate after chmod OK")
         finally:
             if process is not None:
                 if os.path.ismount(mountpoint):

@@ -128,6 +128,8 @@ Linuxでは `rustfs --experimental-write SOURCE MOUNTPOINT` を使います。ma
 
 読み書きマウントは、ファイル・ディレクトリの作成、部分書き込み、サイズ・所有者モードの変更、削除、renameによる原子的な置換、同期に対応します。リンクと共有ユーザー向けのアクセス権は今後の対象です。
 
+Linuxでは、モード `000` を指定して作成したファイルも、その作成で取得した記述子から読み書きできます。新たに開くときは保存されたモードが適用されます。書き込み用に開いた記述子は、後でモードを変えたりファイルを削除・置換したりしても、元のファイルを `ftruncate` できます。
+
 `make linux-mount-test` は、DockerのLinuxゲストで `/dev/fuse` を使い、一般ユーザーで使い捨ての参照ボリュームをマウントし、保存・置換を試します。置換前後にFUSEプロセスを強制終了し、再マウントでWALを復旧します。この試験はホストのボリュームをマウントしません。
 
 macOSではホストに `com.apple.developer.fskit.mount`、拡張側に `com.apple.developer.fskit.fsmodule` を認可した署名環境が必要です。現在の検証環境では署名済み実マウントが未確認です。プロセス内ではSwiftからRustへの書き込み、切り詰め、置換と旧ファイルの読み取りを試験しています。 [Apple FSKitマウントAPI](https://developer.apple.com/documentation/fskit/fsclient/mountsinglevolume%28resource%3Abundleid%3Aoptions%3Acompletionhandler%3A%29)
@@ -182,7 +184,7 @@ FSKitの評価用ブロック経路では、FAT16の認識・ロード・読み�
 | [fs-core](crates/fs-core/src/lib.rs) | ボリューム単位のセッション、世代、名前、参照、範囲検査、同期 |
 | [backend-reference](crates/backend-reference/src/lib.rs) | SQLite、整合性検査、索引による分割列挙、64 KiB単位のチャンクと穴の読み取り |
 | [backend-fat16](crates/backend-fat16/src/lib.rs) | 評価用FAT16イメージの割当解析と直接読取用の物理範囲 |
-| [fs-ffi](crates/fs-ffi/src/lib.rs) / [ヘッダー](include/fs_core.h) | ボリュームID、属性・一覧、参照とファイルハンドルの管理、読み書き、拡張属性、時刻、ABI 1.7の読取系要求の中断 |
+| [fs-ffi](crates/fs-ffi/src/lib.rs) / [ヘッダー](include/fs_core.h) | ボリュームID、属性・一覧、参照とファイルハンドルの管理、読み書き、拡張属性、時刻、読取系要求の中断。ABI 1.8で作成時のハンドル取得と記述子経由のサイズ変更を追加 |
 | [Extension](macos/Extension/Volume27.swift) / [Host](macos/Host/MountController.swift) | FSItem管理、読み取り、マウント要求と取り出し |
 | [adapter-fuse3](crates/adapter-fuse3/main.c) | Linuxのコールバック、inodeとopen参照、エラー変換 |
 | [試験](crates/backend-reference/tests/snapshot.rs) / [結合試験](tests) | 10万件の列挙、4 GiB超の疎ファイル、別プロセスとの排他、異常入力、Swift・C・libfuse3経路 |
