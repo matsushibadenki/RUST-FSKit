@@ -34,7 +34,7 @@ mac-build: mac-project
 
 linux:
 	cargo build --release --locked
-	$(CC) -std=c11 -Wall -Wextra -Werror -Iinclude crates/adapter-fuse3/main.c target/release/libfs_ffi.a \
+	$(CC) -std=c11 -Wall -Wextra -Werror -pthread -Iinclude crates/adapter-fuse3/main.c target/release/libfs_ffi.a \
 	    $$(pkg-config --cflags --libs fuse3) -ldl -lm -o target/release/rustfs
 
 linux-test:
@@ -44,6 +44,7 @@ linux-test:
 .PHONY: linux-mount-test
 linux-mount-test: linux-test
 	docker run --rm --network none --device=/dev/fuse --cap-add SYS_ADMIN rust-fskit-check runuser -u nobody -- python3 tests/mount_linux.py
+	docker run --rm --network none --device=/dev/fuse --cap-add SYS_ADMIN rust-fskit-check runuser -u nobody -- python3 tests/mount_control.py
 
 CRASH_CYCLES ?= 1000
 .PHONY: linux-crash-test

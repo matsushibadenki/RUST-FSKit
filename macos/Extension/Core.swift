@@ -6,9 +6,128 @@ func check(_ status: Int32) throws {
   let codes: [POSIXErrorCode] = [
     .EIO, .ENOENT, .ESTALE, .EACCES, .EIO, .EINVAL, .EROFS,
     .EBUSY, .ENOTSUP, .ENOSPC, .ECANCELED, .EFBIG, .ENOTDIR, .EISDIR, .EEXIST, .ENOTEMPTY,
-    .ENOATTR, .ERANGE,
+    .ENOATTR, .ERANGE, .ETIMEDOUT,
   ]
   throw POSIXError(codes.indices.contains(Int(status)) ? codes[Int(status)] : .EIO)
+}
+
+// Admission and shutdown share this lock so no read can enter the worker
+// queue after a lifecycle barrier has begun draining it.
+final class ReadAdmission: @unchecked Sendable {
+  private let lock = NSLock()
+  private var generation: UInt64 = 0
+  private var active = false
+  private let timeout: DispatchTimeInterval
+
+  init(timeout: DispatchTimeInterval = .seconds(30)) { self.timeout = timeout }
+
+  func start() { lock.withLock { active = true } }
+  func stop() {
+    lock.withLock {
+      active = false
+      generation &+= 1
+    }
+  }
+
+  fileprivate func admits(_ generation: UInt64) -> Bool {
+    lock.withLock { active && self.generation == generation }
+  }
+
+  private func newRequest() -> ReadRequest {
+    lock.withLock {
+      ReadRequest(admission: self, generation: generation, deadline: .now() + timeout)
+    }
+  }
+
+  private func enqueue(_ request: ReadRequest, on worker: Worker, bytes: Int = 0,
+                       _ work: @escaping () -> Void) throws {
+    try lock.withLock {
+      guard active, generation == request.generation else { throw POSIXError(.ECANCELED) }
+      guard worker.submit(bytes: bytes, work) else { throw POSIXError(.EBUSY) }
+    }
+  }
+
+  // Publish callback results on the same worker as reclaim. The body owns
+  // any acquired reference until it checks for cancellation before returning.
+  func submit<T>(on worker: Worker, _ body: @escaping (ReadRequest) throws -> T,
+                 reply: @escaping (Result<T, Error>) -> Void) {
+    let request = newRequest()
+    do {
+      try enqueue(request, on: worker) {
+        reply(Result {
+          try request.check()
+          return try body(request)
+        })
+      }
+    } catch {
+      reply(.failure(error))
+    }
+  }
+
+  func run<T>(on worker: Worker, bytes: Int = 0, _ body: @escaping (ReadRequest) throws -> T)
+    async throws -> T
+  {
+    let request = newRequest()
+    return try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { continuation in
+        do {
+          try enqueue(request, on: worker, bytes: bytes) {
+            continuation.resume(with: Result {
+              try request.check()
+              let result = try body(request)
+              try request.check()
+              return result
+            })
+          }
+        } catch {
+          continuation.resume(throwing: error)
+        }
+      }
+    } onCancel: {
+      request.cancel()
+    }
+  }
+}
+
+private func withReadControl<T>(_ request: ReadRequest?, _ body: (fs_read_control_v1) -> T) -> T {
+  if let request { return request.withControl(body) }
+  return body(fs_read_control_v1())
+}
+
+final class ReadRequest: @unchecked Sendable {
+  private let admission: ReadAdmission
+  fileprivate let generation: UInt64
+  private let deadline: DispatchTime
+  private let lock = NSLock()
+  private var cancelled = false
+
+  fileprivate init(admission: ReadAdmission, generation: UInt64, deadline: DispatchTime) {
+    self.admission = admission
+    self.generation = generation
+    self.deadline = deadline
+  }
+
+  fileprivate func cancel() { lock.withLock { cancelled = true } }
+  private func status() -> Int32 {
+    if lock.withLock({ cancelled }) || !admission.admits(generation) {
+      return Int32(FS_CANCELLED.rawValue)
+    }
+    return DispatchTime.now() >= deadline ? Int32(FS_TIMED_OUT.rawValue) : 0
+  }
+  func check() throws {
+    let result = status()
+    if result != 0 { throw POSIXError(result == FS_CANCELLED.rawValue ? .ECANCELED : .ETIMEDOUT) }
+  }
+  func withControl<T>(_ body: (fs_read_control_v1) -> T) -> T {
+    withExtendedLifetime(self) {
+      body(fs_read_control_v1(
+        check: { pointer in
+          guard let pointer else { return Int32(FS_INVALID.rawValue) }
+          return Unmanaged<ReadRequest>.fromOpaque(pointer).takeUnretainedValue().status()
+        },
+        context: Unmanaged.passUnretained(self).toOpaque()))
+    }
+  }
 }
 
 // Single SQLite connection. Keep lifecycle calls available when read admission is full.
@@ -74,7 +193,7 @@ final class Core {
   init(_ url: URL, writable: Bool = false) throws {
     self.url = url
     self.writable = writable
-    guard url.isFileURL, fs_abi_version() >> 16 == 1, fs_abi_version() & 65535 >= 5 else {
+    guard url.isFileURL, fs_abi_version() >> 16 == 1, fs_abi_version() & 65535 >= 7 else {
       throw POSIXError(.ENOTSUP)
     }
     scoped = url.startAccessingSecurityScopedResource()
@@ -121,16 +240,30 @@ final class Core {
     return item
   }
 
-  func lookup(_ parent: Item, _ name: Data) throws -> Item {
+  func lookup(_ parent: Item, _ name: Data, request: ReadRequest? = nil) throws -> Item {
     guard (1...255).contains(name.count) else { throw POSIXError(.EINVAL) }
     var entry = fs_entry_v2()
-    try name.withUnsafeBytes {
-      try check(
-        fs_lookup_entry_v2(
-          handle, next(), parent.key, $0.bindMemory(to: UInt8.self).baseAddress, UInt32(name.count),
-          &entry))
+    try name.withUnsafeBytes { bytes in
+      try check(withReadControl(request) { control in
+        fs_lookup_controlled_v1(
+          handle, next(), parent.key, bytes.bindMemory(to: UInt8.self).baseAddress, UInt32(name.count),
+          &entry, control)
+      })
     }
     return try retain(entry)
+  }
+
+  func lookupResult<T>(_ parent: Item, _ name: Data, request: ReadRequest,
+                       makeResult: (Item) throws -> T) throws -> T {
+    let item = try lookup(parent, name, request: request)
+    do {
+      let result = try makeResult(item)
+      try request.check()
+      return result
+    } catch {
+      try release(item, count: 1)
+      throw error
+    }
   }
 
   private func retain(_ entry: fs_entry_v2) throws -> Item {
@@ -150,10 +283,10 @@ final class Core {
     return item
   }
 
-  func refresh(_ item: Item) throws {
-    if writable {
+  func refresh(_ item: Item, request: ReadRequest? = nil) throws {
+    if writable || request != nil {
       var stat = fs_entry_v2()
-      try check(fs_stat_entry_v2(handle, next(), item.key, &stat))
+      try check(withReadControl(request) { fs_stat_controlled_v1(handle, next(), item.key, &stat, $0) })
       applyMetadata(stat, to: item)
     }
   }
@@ -254,15 +387,17 @@ final class Core {
     }
   }
 
-  func release(_ item: Item) throws {
-    guard item.references != 0 else { return }
+  func release(_ item: Item, count: UInt64? = nil) throws {
+    let count = count ?? item.references
+    guard count != 0 else { return }
     _ = try self.item(item)
-    try check(fs_forget_v1(handle, next(), item.key, item.references))
-    item.references = 0
-    items.removeValue(forKey: item.key.id)
+    try check(fs_forget_v1(handle, next(), item.key, count))
+    item.references -= count
+    if item.references == 0 { items.removeValue(forKey: item.key.id) }
   }
 
-  func list(_ parent: Item, after cookie: UInt64, verifier: UInt64, consume: (fs_entry_v2) -> Bool)
+  func list(_ parent: Item, after cookie: UInt64, verifier: UInt64, request control: ReadRequest? = nil,
+            consume: (fs_entry_v2) -> Bool)
     throws
   {
     var page = [fs_entry_v2](repeating: fs_entry_v2(), count: 128)
@@ -270,11 +405,18 @@ final class Core {
     while true {
       var n: UInt32 = 0
       var version: UInt64 = 0
-      let status = fs_list_v2(
-        handle, next(), parent.key, cursor, verifier, &page, 128, &n, &version)
+      try control?.check()
+      let status = if let control {
+        control.withControl {
+          fs_list_controlled_v1(handle, next(), parent.key, cursor, verifier, &page, 128, &n, &version, $0)
+        }
+      } else {
+        fs_list_v2(handle, next(), parent.key, cursor, verifier, &page, 128, &n, &version)
+      }
       if status == FS_STALE.rawValue { throw FSError(.invalidDirectoryCookie) }
       try check(status)
       for entry in page.prefix(Int(n)) {
+        try control?.check()
         if !consume(entry) { return }
         cursor = entry.stat.node.id
       }
@@ -282,19 +424,26 @@ final class Core {
     }
   }
 
-  func read(_ file: Item, offset: off_t, length: Int, into bytes: UnsafeMutableRawBufferPointer)
+  func read(_ file: Item, offset: off_t, length: Int, into bytes: UnsafeMutableRawBufferPointer,
+            request control: ReadRequest? = nil)
     throws -> Int
   {
     guard offset >= 0, length >= 0, length <= bytes.count, offset <= Int64.max - Int64(length)
     else { throw POSIXError(.EINVAL) }
     var done = 0
     while done < length {
+      try control?.check()
       let size = min(length - done, 1 << 20)
       var n: UInt32 = 0
-      try check(
-        fs_read_at_v1(
-          handle, next(), file.key, UInt64(offset) + UInt64(done),
-          bytes.bindMemory(to: UInt8.self).baseAddress?.advanced(by: done), UInt32(size), &n))
+      let start = UInt64(offset) + UInt64(done)
+      let destination = bytes.bindMemory(to: UInt8.self).baseAddress?.advanced(by: done)
+      if let control {
+        try check(control.withControl {
+          fs_read_controlled_v1(handle, next(), file.key, 0, start, destination, UInt32(size), &n, $0)
+        })
+      } else {
+        try check(fs_read_at_v1(handle, next(), file.key, start, destination, UInt32(size), &n))
+      }
       done += Int(n)
       if n < size { break }
     }
@@ -306,33 +455,35 @@ final class Core {
     try check(status)
   }
 
-  func getXattr(_ item: Item, name: Data) throws -> Data {
+  func getXattr(_ item: Item, name: Data, request: ReadRequest? = nil) throws -> Data {
     guard (1...255).contains(name.count) else { throw POSIXError(.EINVAL) }
     let capacity = Int(FS_XATTR_SIZE_LIMIT)
     var value = Data(count: capacity)
     var count: UInt32 = 0
     try name.withUnsafeBytes { key in
       try value.withUnsafeMutableBytes { dst in
-        try checkXattr(
-          fs_get_xattr_v1(
+        try checkXattr(withReadControl(request) {
+          fs_get_xattr_controlled_v1(
             handle, next(), item.key, UInt32(FS_XATTR_DARWIN),
             key.bindMemory(to: UInt8.self).baseAddress, UInt32(key.count),
-            dst.bindMemory(to: UInt8.self).baseAddress, UInt32(capacity), &count))
+            dst.bindMemory(to: UInt8.self).baseAddress, UInt32(capacity), &count, $0)
+        })
       }
     }
     value.count = Int(count)
     return value
   }
 
-  func listXattrs(_ item: Item) throws -> [FSFileName] {
+  func listXattrs(_ item: Item, request: ReadRequest? = nil) throws -> [FSFileName] {
     let capacity = Int(FS_XATTR_SIZE_LIMIT)
     var names = Data(count: capacity)
     var count: UInt32 = 0
     try names.withUnsafeMutableBytes { dst in
-      try checkXattr(
-        fs_list_xattrs_v1(
+      try checkXattr(withReadControl(request) {
+        fs_list_xattrs_controlled_v1(
           handle, next(), item.key, UInt32(FS_XATTR_DARWIN),
-          dst.bindMemory(to: UInt8.self).baseAddress, UInt32(capacity), &count))
+          dst.bindMemory(to: UInt8.self).baseAddress, UInt32(capacity), &count, $0)
+      })
     }
     return names.prefix(Int(count)).split(separator: 0).map { FSFileName(data: Data($0)) }
   }
@@ -367,27 +518,35 @@ final class Core {
     try check(fs_barrier_v1(handle, next(), &sequence))
   }
 
+  func clearMountedItems() throws {
+    guard let root = items[1]?.entry else { return }
+    for item in Array(items.values) { try release(item) }
+    items = [1: Item(root)]
+  }
+
   func shutdown() throws {
-    if handle != nil {
-      try sync()
-      for item in Array(items.values) { try release(item) }
-      try check(fs_close_v1(&handle))
+    defer {
       items.removeAll()
+      if scoped {
+        url.stopAccessingSecurityScopedResource()
+        scoped = false
+      }
     }
-    if scoped {
-      url.stopAccessingSecurityScopedResource()
-      scoped = false
+    if handle != nil {
+      do {
+        try sync()
+        for item in Array(items.values) { try release(item) }
+        try check(fs_close_v1(&handle))
+      } catch {
+        // The worker is drained. Preserve any WAL for recovery and unlock.
+        _ = fs_abandon_v1(&handle)
+        throw error
+      }
     }
   }
 
   deinit {
-    do {
-      try shutdown()
-    } catch {
-      // No queue operation retains this object at deinit, so the session is drained.
-      _ = fs_abandon_v1(&handle)
-      if scoped { url.stopAccessingSecurityScopedResource() }
-    }
+    try? shutdown()
   }
 }
 

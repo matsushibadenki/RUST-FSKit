@@ -3,6 +3,9 @@ use crate::{node_stat, sql};
 use fs_core::{Error, Node, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 
+mod host;
+pub(crate) use host::{export_to_host, import_from_host};
+
 pub const XATTR_LIMIT: usize = 65_536;
 
 #[derive(Clone, Copy)]
@@ -54,6 +57,12 @@ pub enum XattrChange<'a> {
     Remove,
 }
 
+pub(crate) fn names(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    bytes
+        .split(|&byte| byte == 0)
+        .filter(|name| !name.is_empty())
+}
+
 pub(crate) fn get(
     db: &Connection,
     node: Node,
@@ -78,6 +87,17 @@ pub(crate) fn list(
     namespace: XattrNamespace,
     include_unlinked: bool,
 ) -> Result<Vec<u8>> {
+    list_checked(db, node, namespace, include_unlinked, &|| Ok(()))
+}
+
+pub(crate) fn list_checked(
+    db: &Connection,
+    node: Node,
+    namespace: XattrNamespace,
+    include_unlinked: bool,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Vec<u8>> {
+    check()?;
     check_access(db, node, 0o400, include_unlinked)?;
     let mut query = sql(db.prepare_cached(
         "SELECT name FROM xattrs WHERE node=? AND length(name) BETWEEN 1 AND 255 ORDER BY name",
@@ -85,6 +105,7 @@ pub(crate) fn list(
     let mut rows = sql(query.query([node.id]))?;
     let mut bytes = Vec::new();
     while let Some(row) = sql(rows.next())? {
+        check()?;
         let name_ref = sql(row.get_ref(0))?;
         let name = name_ref.as_blob().map_err(|_| Error::Io)?;
         if namespace.validate(name).is_ok() {
@@ -95,6 +116,7 @@ pub(crate) fn list(
             bytes.push(0);
         }
     }
+    check()?;
     Ok(bytes)
 }
 

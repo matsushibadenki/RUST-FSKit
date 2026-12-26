@@ -116,25 +116,29 @@ final class BlockMedium {
 private final class BlockReader {
   let medium: BlockMedium
   let cancelled: () -> Bool
+  let checkRequest: () throws -> Void
   var error: Error?
 
-  init(_ medium: BlockMedium, cancelled: @escaping () -> Bool) {
+  init(_ medium: BlockMedium, cancelled: @escaping () -> Bool, checkRequest: @escaping () throws -> Void) {
     self.medium = medium
     self.cancelled = cancelled
+    self.checkRequest = checkRequest
   }
 }
 
 private func withBlockReader(
   _ medium: BlockMedium, cancelled: @escaping () -> Bool = { false },
+  checkRequest: @escaping () throws -> Void = {},
   _ operation: (fs_block_read, UnsafeMutableRawPointer) -> Int32
 ) throws {
-  let reader = BlockReader(medium, cancelled: cancelled)
+  let reader = BlockReader(medium, cancelled: cancelled, checkRequest: checkRequest)
   let status = withExtendedLifetime(reader) {
     operation(
       { context, offset, data, length in
         guard let context else { return 1 }
         let reader = Unmanaged<BlockReader>.fromOpaque(context).takeUnretainedValue()
         do {
+          try reader.checkRequest()
           guard !reader.cancelled() else { throw POSIXError(.ECANCELED) }
           guard reader.medium.isLive() else { throw POSIXError(.ENXIO) }
           try reader.medium.read(offset, UnsafeMutableRawBufferPointer(start: data, count: length))
@@ -146,6 +150,7 @@ private func withBlockReader(
       }, Unmanaged.passUnretained(reader).toOpaque())
   }
   if let error = reader.error { throw error }
+  try checkRequest()
   guard !cancelled() else { throw POSIXError(.ECANCELED) }
   try check(status)
 }
@@ -216,12 +221,13 @@ final class BlockTransfer {
     return medium
   }
 
-  func read(_ node: fs_node, offset: UInt64, into buffer: UnsafeMutableRawBufferPointer)
+  func read(_ node: fs_node, offset: UInt64, into buffer: UnsafeMutableRawBufferPointer,
+            request: ReadRequest? = nil)
     throws -> Int
   {
     let medium = try requireLive()
     var count = 0
-    try withBlockReader(medium) { read, context in
+    try withBlockReader(medium, checkRequest: { if let request { try request.check() } }) { read, context in
       fs_offload_read_v1(
         handle, node, offset, buffer.bindMemory(to: UInt8.self).baseAddress, buffer.count,
         read, context, &count)

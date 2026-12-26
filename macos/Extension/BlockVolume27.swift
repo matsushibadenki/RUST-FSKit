@@ -6,6 +6,7 @@ final class BlockVolume27: BlockCompletionVolume, FSVolume.Handler, FSVolume.Rea
 {
   let transfer: BlockTransfer
   private let worker: Worker
+  private let reads: ReadAdmission
   private let root: BlockItem
   private let entries: [BlockEntry]
   private let named: [Data: BlockEntry]
@@ -15,9 +16,10 @@ final class BlockVolume27: BlockCompletionVolume, FSVolume.Handler, FSVolume.Rea
   private var mounted = false
   private var unmountReceived = false
 
-  init(_ transfer: BlockTransfer, worker: Worker) throws {
+  init(_ transfer: BlockTransfer, worker: Worker, reads: ReadAdmission = ReadAdmission()) throws {
     self.transfer = transfer
     self.worker = worker
+    self.reads = reads
     root = BlockItem(
       BlockEntry(
         name: Data(),
@@ -74,6 +76,7 @@ final class BlockVolume27: BlockCompletionVolume, FSVolume.Handler, FSVolume.Rea
         throw POSIXError(.ESTALE)
       }
       self.active = true
+      self.reads.start()
       return result
     }
   }
@@ -87,16 +90,20 @@ final class BlockVolume27: BlockCompletionVolume, FSVolume.Handler, FSVolume.Rea
   }
   func synchronize(flags: FSSyncFlags) async throws {}
   func unmount() async {
+    reads.stop()
     try? await worker.run(control: true) {
       try self.drain()
       self.unmountReceived = true
+      self.items.removeAll()
     }
   }
   func deactivateVolume(options: FSDeactivateOptions) async throws {
+    reads.stop()
     try await worker.run(control: true) { try self.drain() }
   }
 
   private func drain() throws {
+    reads.stop()
     active = false
     draining = true
     try transfer.beginDraining()
@@ -146,37 +153,49 @@ final class BlockVolume27: BlockCompletionVolume, FSVolume.Handler, FSVolume.Rea
 
   // The caller serializes access on the volume worker.
   func file(named name: FSFileName) throws -> BlockItem {
-    guard let entry = named[Self.key(name.data)] else { throw POSIXError(.ENOENT) }
+    let entry = try entry(named: name)
     let id = entry.file.node.id
     let item = items[id] ?? BlockItem(entry, owner: transfer.instanceID)
     items[id] = item
     return item
   }
 
-  private func lookup(_ name: FSFileName, in directory: FSItem, context: FSContext) throws
-    -> BlockItem
-  {
+  private func entry(named name: FSFileName) throws -> BlockEntry {
+    guard let entry = named[Self.key(name.data)] else { throw POSIXError(.ENOENT) }
+    return entry
+  }
+
+  private func lookupResult<T>(_ name: FSFileName, in directory: FSItem, context: FSContext,
+                               request: ReadRequest, makeResult: (BlockItem) throws -> T) throws -> T {
     try authorize(context)
     guard directory === root else { throw POSIXError(.ENOTDIR) }
-    return try file(named: name)
+    let entry = try entry(named: name)
+    let id = entry.file.node.id
+    let item = items[id] ?? BlockItem(entry, owner: transfer.instanceID)
+    let result = try makeResult(item)
+    try request.check()
+    items[id] = item
+    return result
   }
 
   func lookupItem(
     named name: FSFileName, in directory: FSItem, context: FSContext,
     replyHandler reply: @escaping @Sendable (FSLookupItemResult?, Error?) -> Void
   ) {
-    if !worker.submit({
-      do {
-        let item = try self.lookup(name, in: directory, context: context)
+    reads.submit(on: worker) { request in
+      try self.lookupResult(name, in: directory, context: context, request: request) { item in
         guard
           let result = FSLookupItemResult(
             foundItem: item, itemName: FSFileName(data: item.entry.name),
             itemAttributes: item.entry.attributes)
         else { throw POSIXError(.EIO) }
-        reply(result, nil)
-      } catch { reply(nil, error) }
-    }) {
-      reply(nil, POSIXError(.EBUSY))
+        return result
+      }
+    } reply: { result in
+      switch result {
+      case .success(let value): reply(value, nil)
+      case .failure(let error): reply(nil, error)
+      }
     }
   }
 
@@ -185,24 +204,26 @@ final class BlockVolume27: BlockCompletionVolume, FSVolume.Handler, FSVolume.Rea
     replyHandler reply: @escaping @Sendable (FSLookupItemKOIOResult?, Error?) -> Void
   ) {
     // Opportunistic maps are optional. Serve lookup and wait for blockmapFile.
-    if !worker.submit({
-      do {
-        let item = try self.lookup(name, in: directory, context: context)
+    reads.submit(on: worker) { request in
+      try self.lookupResult(name, in: directory, context: context, request: request) { item in
         guard
           let result = FSLookupItemKOIOResult(
             foundItem: item, itemName: FSFileName(data: item.entry.name),
             itemAttributes: item.entry.attributes)
         else { throw POSIXError(.EIO) }
-        reply(result, nil)
-      } catch { reply(nil, error) }
-    }) {
-      reply(nil, POSIXError(.EBUSY))
+        return result
+      }
+    } reply: { result in
+      switch result {
+      case .success(let value): reply(value, nil)
+      case .failure(let error): reply(nil, error)
+      }
     }
   }
 
   func reclaimItem(_ item: FSItem) async throws {
     try await worker.run(control: true) {
-      guard item !== self.root else { return }
+      guard self.active, item !== self.root else { return }
       let file = try self.item(item)
       _ = file.tryReclaim { self.items.removeValue(forKey: file.entry.file.node.id) }
     }
@@ -211,7 +232,7 @@ final class BlockVolume27: BlockCompletionVolume, FSVolume.Handler, FSVolume.Rea
   func attributes(
     _ desiredAttributes: FSItem.GetAttributesRequest, of item: FSItem, context: FSContext
   ) async throws -> FSGetAttributesResult {
-    try await worker.run {
+    try await reads.run(on: worker) { _ in
       try self.authorize(context)
       guard let result = FSGetAttributesResult(attributes: try self.item(item).entry.attributes)
       else { throw POSIXError(.EIO) }
@@ -223,7 +244,7 @@ final class BlockVolume27: BlockCompletionVolume, FSVolume.Handler, FSVolume.Rea
     _ directory: FSItem, startingAt cookie: FSDirectoryCookie, verifier: FSDirectoryVerifier,
     attributes: FSItem.GetAttributesRequest?, packer: FSDirectoryEntryPacker, context: FSContext
   ) async throws -> FSEnumerateDirectoryResult {
-    try await worker.run {
+    try await reads.run(on: worker) { request in
       try self.authorize(context)
       guard directory === self.root else { throw POSIXError(.ENOTDIR) }
       guard verifier == .initial || verifier.rawValue == 1 else {
@@ -234,6 +255,7 @@ final class BlockVolume27: BlockCompletionVolume, FSVolume.Handler, FSVolume.Rea
       guard start <= UInt64(self.entries.count) + 2 else { throw FSError(.invalidDirectoryCookie) }
       if attributes == nil {
         for (index, name) in [".", ".."].enumerated() where start <= UInt64(index) {
+          try request.check()
           if !packer.packEntry(
             name: FSFileName(string: name), itemType: .directory,
             itemID: index == 0 ? .rootDirectory : .parentOfRoot,
@@ -244,6 +266,7 @@ final class BlockVolume27: BlockCompletionVolume, FSVolume.Handler, FSVolume.Rea
         }
       }
       for (index, entry) in self.entries.enumerated() where index + 2 >= Int(start) {
+        try request.check()
         if !packer.packEntry(
           name: FSFileName(data: entry.name), itemType: .file,
           itemID: fs_entry_v2.identifier(entry.file.node.id),
@@ -261,7 +284,7 @@ final class BlockVolume27: BlockCompletionVolume, FSVolume.Handler, FSVolume.Rea
     async throws -> FSReadFileResult
   {
     guard offset >= 0, length >= 0, length <= 32 << 20 else { throw POSIXError(.EINVAL) }
-    return try await worker.run(bytes: length) {
+    return try await reads.run(on: worker, bytes: length) { request in
       guard self.active else { throw POSIXError(.ESTALE) }
       let entry = try self.item(item).entry
       guard entry.file.node.id != 1 else { throw POSIXError(.EISDIR) }
@@ -269,11 +292,12 @@ final class BlockVolume27: BlockCompletionVolume, FSVolume.Handler, FSVolume.Rea
         guard length <= bytes.count else { throw POSIXError(.EINVAL) }
         var total = 0
         while total < length {
+          try request.check()
           let count = min(length - total, 1 << 20)
           let dst = UnsafeMutableRawBufferPointer(rebasing: bytes[total..<total + count])
           let read = try self.transfer.read(
             entry.file.node, offset: UInt64(offset) + UInt64(total),
-            into: dst)
+            into: dst, request: request)
           total += read
           if read < count { break }
         }

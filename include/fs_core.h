@@ -1,5 +1,5 @@
 /* /include/fs_core.h
- * ABI 1.5. Writable open is an explicit opt-in (read_only == 0).
+ * ABI 1.7. Writable open is an explicit opt-in (read_only == 0).
  * Pointers are borrowed for one call, not retained. Zero means success.
  * Status is portable; convert to the target platform's errno in its adapter.
  * On failure scalar/record outputs are zero. Discard buffer contents.
@@ -23,7 +23,7 @@ enum fs_status_v1 {
     FS_OK=0, FS_NOENT=1, FS_STALE=2, FS_DENIED=3, FS_IO=4,
     FS_INVALID=5, FS_READ_ONLY=6, FS_BUSY=7, FS_UNSUPPORTED=8,
     FS_NOSPC=9, FS_CANCELLED=10, FS_TOO_LARGE=11, FS_NOTDIR=12, FS_ISDIR=13,
-    FS_EXISTS=14, FS_NOTEMPTY=15, FS_NOATTR=16, FS_RANGE=17
+    FS_EXISTS=14, FS_NOTEMPTY=15, FS_NOATTR=16, FS_RANGE=17, FS_TIMED_OUT=18
 };
 /* 1.1 additions. Names are not NUL terminated.
  * Start with cookie = verifier = 0. Resume after the last consumed child
@@ -141,6 +141,35 @@ int32_t fs_list_v2(fs_session *, fs_request, fs_node parent, uint64_t cookie,
  * sessions permit the original child to disappear. retain=1 pins every entry. */
 int32_t fs_list_linux_v2(fs_session *, fs_request, fs_node parent, uint64_t after,
     uint32_t retain, fs_entry_v2 *dst, uint32_t cap, uint32_t *count);
+
+/* ABI 1.6. A borrowed, synchronous callback returns FS_OK, FS_CANCELLED or
+ * FS_TIMED_OUT. It may be called under the volume lock and must not reenter
+ * the session. A failed page transfers no refs. After success, balance any
+ * Linux retained entries even if cancellation prevents delivering them. */
+typedef struct { int32_t (*check)(void *); void *context; } fs_read_control_v1;
+/* fh=0 selects item-level read; otherwise validate the open file handle. */
+int32_t fs_read_controlled_v1(fs_session *, fs_request, fs_node, uint64_t fh,
+    uint64_t offset, uint8_t *dst, uint32_t cap, uint32_t *count, fs_read_control_v1);
+int32_t fs_list_controlled_v1(fs_session *, fs_request, fs_node, uint64_t cookie,
+    uint64_t verifier, fs_entry_v2 *dst, uint32_t cap, uint32_t *count, uint64_t *version,
+    fs_read_control_v1);
+int32_t fs_list_linux_controlled_v1(fs_session *, fs_request, fs_node, uint64_t after,
+    uint32_t retain, fs_entry_v2 *dst, uint32_t cap, uint32_t *count, fs_read_control_v1);
+/* After draining callbacks and discarding all file handles, release any open
+ * instances the OS did not explicitly close. Call before the final barrier. */
+int32_t fs_drain_open_files_v1(fs_session *, fs_request);
+
+/* ABI 1.7. A successful lookup transfers one reference to the caller.
+ * Return it with fs_forget_v1 if the result cannot be delivered. A failed
+ * lookup acquires no reference. Xattr size queries use the same contract as v1. */
+int32_t fs_lookup_controlled_v1(fs_session *, fs_request, fs_node parent,
+    const uint8_t *name, uint32_t len, fs_entry_v2 *out, fs_read_control_v1);
+int32_t fs_stat_controlled_v1(fs_session *, fs_request, fs_node, fs_entry_v2 *out, fs_read_control_v1);
+int32_t fs_get_xattr_controlled_v1(fs_session *, fs_request, fs_node, uint32_t ns,
+    const uint8_t *name, uint32_t name_len, uint8_t *dst, uint32_t capacity, uint32_t *out_count,
+    fs_read_control_v1);
+int32_t fs_list_xattrs_controlled_v1(fs_session *, fs_request, fs_node, uint32_t ns,
+    uint8_t *dst, uint32_t capacity, uint32_t *out_count, fs_read_control_v1);
 
 /* Separate FSKit offload interface. Serialize all calls for a handle.
  * Callbacks are synchronous, never retained, and must not reenter the handle.

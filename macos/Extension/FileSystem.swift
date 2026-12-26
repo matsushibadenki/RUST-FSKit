@@ -5,6 +5,8 @@ final class ReferenceFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations,
   FSManageableResourceMaintenanceOperations
 {
   private let worker = Worker()
+  // FSUnaryFileSystem only loads one volume at a time.
+  private let reads = ReadAdmission()
   private var current: Volume27?
   private var currentBlock: BlockVolume27?
 
@@ -48,7 +50,7 @@ final class ReferenceFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations,
     }
     return try await worker.run {
       guard self.current == nil, self.currentBlock == nil else { throw POSIXError(.EBUSY) }
-      let volume = Volume27(try self.openResource(resource), worker: self.worker)
+      let volume = Volume27(try self.openResource(resource), worker: self.worker, reads: self.reads)
       self.current = volume
       self.containerStatus = .ready
       return volume
@@ -60,7 +62,7 @@ final class ReferenceFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations,
       guard self.current == nil, self.currentBlock == nil else { throw POSIXError(.EBUSY) }
       let transfer = try BlockTransfer(medium())
       do {
-        let volume = try BlockVolume27(transfer, worker: self.worker)
+        let volume = try BlockVolume27(transfer, worker: self.worker, reads: self.reads)
         self.currentBlock = volume
         self.containerStatus = .ready
         return volume
@@ -120,6 +122,7 @@ final class ReferenceFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations,
   }
 
   func unloadResource(resource: FSResource, options: FSTaskOptions) async throws {
+    reads.stop()
     try await worker.run(control: true) {
       if let block = self.currentBlock {
         try block.unload(resource)
@@ -127,8 +130,8 @@ final class ReferenceFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations,
         self.containerStatus = .notReady(status: POSIXError(.ENXIO))
         return
       }
+      defer { self.current = nil }
       try self.current?.core.shutdown()
-      self.current = nil
     }
   }
 }

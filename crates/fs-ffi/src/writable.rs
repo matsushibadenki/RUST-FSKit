@@ -88,6 +88,16 @@ impl Snapshot for Volume {
     fn read_exact(&self, node: Node, offset: u64, bytes: &mut [u8]) -> Result<()> {
         self.snapshot().read_exact(node, offset, bytes)
     }
+    fn read_exact_checked(
+        &self,
+        node: Node,
+        offset: u64,
+        bytes: &mut [u8],
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        self.snapshot()
+            .read_exact_checked(node, offset, bytes, check)
+    }
     fn barrier(&self) -> Result<u64> {
         self.snapshot().barrier()
     }
@@ -234,21 +244,35 @@ pub unsafe extern "C" fn fs_release_file_v1(
     key: Key,
     fh: u64,
 ) -> i32 {
+    guard(|| unsafe { call(handle, r, |s| release_file(s, key.into(), fh)) })
+}
+
+fn release_file(s: &mut Core, node: Node, fh: u64) -> Result<()> {
+    let retained = s.has_lookup(node);
+    let writer = s.backend_mut().writer()?;
+    let (stored, file) = writer.files.remove(&fh).ok_or(Error::Stale)?;
+    if stored != node {
+        writer.files.insert(fh, (stored, file));
+        return Err(Error::Stale);
+    }
+    if let Err(error) = writer.editor.close_file_with_lookup(&file, retained) {
+        writer.files.insert(fh, (node, file));
+        return Err(edit_error(error));
+    }
+    reclaim(s, node);
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fs_drain_open_files_v1(handle: *mut Handle, r: Request) -> i32 {
     guard(|| unsafe {
         call(handle, r, |s| {
-            let node = key.into();
-            let retained = s.has_lookup(node);
-            let writer = s.backend_mut().writer()?;
-            let (stored, file) = writer.files.remove(&fh).ok_or(Error::Stale)?;
-            if stored != node {
-                writer.files.insert(fh, (stored, file));
-                return Err(Error::Stale);
+            while let Volume::Writable(writer) = s.backend_mut() {
+                let Some((&fh, &(node, _))) = writer.files.iter().next() else {
+                    break;
+                };
+                release_file(s, node, fh)?;
             }
-            if let Err(error) = writer.editor.close_file_with_lookup(&file, retained) {
-                writer.files.insert(fh, (node, file));
-                return Err(edit_error(error));
-            }
-            reclaim(s, node);
             Ok(())
         })
     })
@@ -263,6 +287,21 @@ record_call!(fs_read_file_v1,u32,(key:Key,fh:u64,offset:u64,dst:*mut u8,cap:u32)
     let writer=s.backend_mut().writer()?;
     writer.editor.read_file(writer.file(key.into(),fh)?,offset,data).map(|n|n as u32).map_err(edit_error)
 });
+
+pub(crate) fn read_file_checked(
+    s: &mut Core,
+    key: Key,
+    fh: u64,
+    offset: u64,
+    data: &mut [u8],
+    check: &dyn Fn() -> Result<()>,
+) -> Result<usize> {
+    let writer = s.backend_mut().writer()?;
+    writer
+        .editor
+        .read_file_checked(writer.file(key.into(), fh)?, offset, data, check)
+        .map_err(edit_error)
+}
 
 fn write(s: &mut Core, node: Node, fh: u64, offset: u64, data: &[u8]) -> Result<Entry> {
     let writer = s.backend_mut().writer()?;
@@ -402,26 +441,90 @@ unsafe fn copy_xattr(bytes: &[u8], dst: *mut u8, capacity: u32) -> Result<u32> {
     Ok(bytes.len() as u32)
 }
 
+impl Volume {
+    fn get_xattr(&self, node: Node, ns: XattrNamespace, name: &[u8]) -> Result<Vec<u8>> {
+        match self {
+            Self::ReadOnly(volume) => volume.get_xattr(node, ns, name),
+            Self::Writable(volume) => volume.editor.get_xattr(node, ns, name),
+        }
+    }
+
+    fn list_xattrs_checked(
+        &self,
+        node: Node,
+        ns: XattrNamespace,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        match self {
+            Self::ReadOnly(volume) => volume.list_xattrs_checked(node, ns, check),
+            Self::Writable(volume) => volume.editor.list_xattrs_checked(node, ns, check),
+        }
+    }
+}
+
 record_call!(fs_get_xattr_v1,u32,(node:Key,ns:u32,p:*const u8,len:u32,dst:*mut u8,cap:u32),s,{
-    let key = node.into();
-    let ns = namespace(ns)?;
-    let key_name = name(p,len)?;
-    let value = match s.backend_mut() {
-        Volume::ReadOnly(r) => r.get_xattr(key,ns,key_name)?,
-        Volume::Writable(w) => w.editor.get_xattr(key,ns,key_name)?,
-    };
+    let value = s.backend_mut().get_xattr(node.into(),namespace(ns)?,name(p,len)?)?;
     copy_xattr(&value,dst,cap)
 });
 
 record_call!(fs_list_xattrs_v1,u32,(node:Key,ns:u32,dst:*mut u8,cap:u32),s,{
-    let key = node.into();
-    let ns = namespace(ns)?;
-    let names = match s.backend_mut() {
-        Volume::ReadOnly(r) => r.list_xattrs(key,ns)?,
-        Volume::Writable(w) => w.editor.list_xattrs(key,ns)?,
-    };
+    let names = s.backend_mut().list_xattrs_checked(node.into(),namespace(ns)?,&|| Ok(()))?;
     copy_xattr(&names,dst,cap)
 });
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fs_get_xattr_controlled_v1(
+    handle: *mut Handle,
+    request: Request,
+    node: Key,
+    ns: u32,
+    attr: *const u8,
+    len: u32,
+    dst: *mut u8,
+    cap: u32,
+    count: *mut u32,
+    control: read_control::ReadControl,
+) -> i32 {
+    guard(|| unsafe {
+        clear(count);
+        control.check()?;
+        call(handle, request, |s| {
+            output(count, || {
+                control.check()?;
+                let value =
+                    s.backend_mut()
+                        .get_xattr(node.into(), namespace(ns)?, name(attr, len)?)?;
+                control.check()?;
+                copy_xattr(&value, dst, cap)
+            })
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fs_list_xattrs_controlled_v1(
+    handle: *mut Handle,
+    request: Request,
+    node: Key,
+    ns: u32,
+    dst: *mut u8,
+    cap: u32,
+    count: *mut u32,
+    control: read_control::ReadControl,
+) -> i32 {
+    guard(|| unsafe {
+        clear(count);
+        control.check()?;
+        call(handle, request, |s| {
+            output(count, || {
+                let names =
+                    s.backend_mut()
+                        .list_xattrs_checked(node.into(), namespace(ns)?, &|| control.check())?;
+                copy_xattr(&names, dst, cap)
+            })
+        })
+    })
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fs_set_xattr_v1(

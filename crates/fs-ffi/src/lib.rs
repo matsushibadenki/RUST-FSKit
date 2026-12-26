@@ -4,6 +4,7 @@
 //! close. Close is exclusive. Calls may overlap otherwise. No pointer escapes.
 #![allow(clippy::missing_safety_doc)]
 mod offload;
+mod read_control;
 use backend_reference::Reference;
 use fs_core::{Entry, Error, Kind, MAX_IO, Node, PAGE, Result, Session, Stat};
 use std::{
@@ -132,7 +133,7 @@ unsafe fn output<T>(p: *mut T, f: impl FnOnce() -> Result<T>) -> Result<()> {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn fs_abi_version() -> u32 {
-    0x10005
+    0x10007
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fs_probe_volume_id_v1(fd: i32, id: *mut [u8; 16]) -> i32 {
@@ -224,12 +225,24 @@ record_call!(fs_stat_node_v1,Info,(node:Key),s,Ok(s.stat(node.into())?.into()));
 record_call!(fs_stat_entry_v1,Record,(node:Key),s,Ok(Entry{stat:s.stat(node.into())?,name:Vec::new()}.into()));
 record_call!(fs_stat_entry_v2,RecordV2,(node:Key),s,Ok(Entry{stat:s.stat(node.into())?,name:Vec::new()}.into()));
 unsafe fn lookup(s: &mut Core, parent: Key, name: *const u8, len: u32) -> Result<Entry> {
+    unsafe { lookup_checked(s, parent, name, len, &|| Ok(())) }
+}
+
+unsafe fn lookup_checked(
+    s: &mut Core,
+    parent: Key,
+    name: *const u8,
+    len: u32,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Entry> {
     if name.is_null() || !(1..=255).contains(&len) {
         return Err(Error::Invalid);
     }
-    s.lookup(parent.into(), unsafe {
-        slice::from_raw_parts(name, len as usize)
-    })
+    s.lookup_checked(
+        parent.into(),
+        unsafe { slice::from_raw_parts(name, len as usize) },
+        check,
+    )
 }
 record_call!(fs_lookup_v1,Info,(parent:Key,name:*const u8,len:u32),s,Ok(lookup(s,parent,name,len)?.stat.into()));
 record_call!(fs_lookup_entry_v1,Record,(parent:Key,name:*const u8,len:u32),s,Ok(lookup(s,parent,name,len)?.into()));

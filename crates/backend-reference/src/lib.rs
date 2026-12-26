@@ -1,11 +1,16 @@
 //! Owner-private reference volumes with a versioned SQLite format.
 #![forbid(unsafe_code)]
+mod compare;
 mod editor;
+mod export;
+mod operation;
 mod xattr;
+pub use compare::{compare, compare_at, compare_at_controlled};
 pub use editor::{AttributeChanges, EditError, Editor, FileAccess, FileHandle, TimeUpdate};
+pub use operation::OperationControl;
 pub use xattr::{XATTR_LIMIT, XattrChange, XattrNamespace};
 
-use fs_core::{Entry, Error, Kind, Node, Result, Snapshot, Stat, name_key};
+use fs_core::{Entry, Error, Kind, Node, ROOT, Result, Snapshot, Stat, name_key};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use rustix::fs::{self, Mode, OFlags};
 use std::{
@@ -19,6 +24,7 @@ use std::{
 
 const DATABASE: &str = "volume.sqlite";
 const CHUNK: u64 = 65536;
+const ORDERED_CHUNKS: &str = "SELECT idx,data FROM chunks WHERE node=? ORDER BY idx";
 const MIGRATE_V2: &str = include_str!("../../../reference/migrate_v2.sql");
 const SCHEMA: &str = include_str!("../../../reference/schema.sql");
 pub const SAMPLE: &[u8] = b"Hello from Rust-FSKit!\n";
@@ -30,6 +36,7 @@ fn sql<T>(r: rusqlite::Result<T>) -> Result<T> {
         Some(DatabaseBusy | DatabaseLocked) => Error::Busy,
         Some(PermissionDenied | AuthorizationForStatementDenied) => Error::Denied,
         Some(ReadOnly) => Error::ReadOnly,
+        Some(OperationInterrupted) => Error::Cancelled,
         _ => Error::Io,
     })
 }
@@ -202,6 +209,27 @@ impl Storage {
 }
 
 impl Reference {
+    fn directory_at(&self, path: &[u8], control: &OperationControl) -> Result<Stat> {
+        control.check()?;
+        let mut stat = self.stat(ROOT)?;
+        if path != b"." {
+            for name in path.split(|&byte| byte == b'/') {
+                control.check()?;
+                if stat.kind != Kind::Directory {
+                    return Err(Error::NotDir);
+                }
+                if stat.mode & 0o100 == 0 {
+                    return Err(Error::Denied);
+                }
+                stat = self.lookup(stat.node, &name_key(name)?)?.stat;
+            }
+        }
+        if stat.kind != Kind::Directory {
+            return Err(Error::NotDir);
+        }
+        Ok(stat)
+    }
+
     pub fn get_xattr(&self, node: Node, namespace: XattrNamespace, name: &[u8]) -> Result<Vec<u8>> {
         xattr::get(&self.db, node, namespace, name, false)
     }
@@ -210,11 +238,25 @@ impl Reference {
         xattr::list(&self.db, node, namespace, false)
     }
 
+    pub fn list_xattrs_checked(
+        &self,
+        node: Node,
+        namespace: XattrNamespace,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        xattr::list_checked(&self.db, node, namespace, false, check)
+    }
+
     pub fn space(&self) -> Result<fs::StatVfs> {
         fs::fstatvfs(&self._lock).map_err(|_| Error::Io)
     }
 
     pub fn open(dir: impl AsFd) -> Result<Self> {
+        Self::open_controlled(dir, &OperationControl::default())
+    }
+
+    pub fn open_controlled(dir: impl AsFd, control: &OperationControl) -> Result<Self> {
+        control.check()?;
         let storage = Storage::open(dir)?;
         // immutable ignores WAL. Never serve the older main file if recovery is needed.
         for suffix in ["-wal", "-journal", "-shm"] {
@@ -222,8 +264,8 @@ impl Reference {
                 return Err(Error::Busy);
             }
         }
-        let db = immutable_connection(&storage)?;
-        let (uuid, version) = validate(&db)?;
+        let mut db = immutable_connection(&storage)?;
+        let (uuid, version) = validate_with_control(&mut db, control)?;
         install_view(&db, version)?;
         sql(db.execute_batch("PRAGMA query_only=ON;"))?;
         Ok(Self {
@@ -312,14 +354,28 @@ fn volume_uuid(db: &Connection) -> Result<[u8; 16]> {
     )
 }
 
+fn validate_with_control(
+    db: &mut Connection,
+    control: &OperationControl,
+) -> Result<([u8; 16], i64)> {
+    if !control.enabled() {
+        return validate(db);
+    }
+    control.check()?;
+    let progress = control.clone();
+    sql(db.progress_handler(1024, Some(move || progress.check().is_err())))?;
+    let result = validate(db);
+    // Never let an expired deadline interrupt rollback or checkpoint cleanup.
+    sql(db.progress_handler(0, None::<fn() -> bool>))?;
+    let validated = result?;
+    control.check()?;
+    Ok(validated)
+}
+
 fn validate(db: &Connection) -> Result<([u8; 16], i64)> {
     let version = validate_schema(db)?;
     let integrity: String = sql(db.query_row("PRAGMA integrity_check", [], |r| r.get(0)))?;
-    if integrity != "ok"
-        || sql(db.prepare("PRAGMA foreign_key_check"))?
-            .exists([])
-            .map_err(|_| Error::Io)?
-    {
+    if integrity != "ok" || sql(sql(db.prepare("PRAGMA foreign_key_check"))?.exists([]))? {
         return Err(Error::Io);
     }
     let uuid = volume_uuid(db)?;
@@ -410,7 +466,16 @@ impl Snapshot for Reference {
     }
 
     fn read_exact(&self, node: Node, offset: u64, bytes: &mut [u8]) -> Result<()> {
-        read_chunks(&self.db, node, offset, bytes)
+        self.read_exact_checked(node, offset, bytes, &|| Ok(()))
+    }
+    fn read_exact_checked(
+        &self,
+        node: Node,
+        offset: u64,
+        bytes: &mut [u8],
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        read_chunks(&self.db, node, offset, bytes, check)
     }
     fn barrier(&self) -> Result<u64> {
         sql(self
@@ -457,7 +522,14 @@ fn list_by_id(db: &Connection, parent: Node, after: u64, limit: usize) -> Result
     sql(sql(query.query_map(params![parent.id, after, limit], entry))?.collect())
 }
 
-fn read_chunks(db: &Connection, node: Node, offset: u64, bytes: &mut [u8]) -> Result<()> {
+fn read_chunks(
+    db: &Connection,
+    node: Node,
+    offset: u64,
+    bytes: &mut [u8],
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    check()?;
     let end = offset
         .checked_add(bytes.len() as u64)
         .ok_or(Error::TooLarge)?;
@@ -469,6 +541,7 @@ fn read_chunks(db: &Connection, node: Node, offset: u64, bytes: &mut [u8]) -> Re
         sql(db.prepare_cached("SELECT idx,data FROM chunks WHERE node=? AND idx BETWEEN ? AND ?"))?;
     let mut rows = sql(stmt.query(params![node.id, offset / CHUNK, (end - 1) / CHUNK]))?;
     while let Some(r) = sql(rows.next())? {
+        check()?;
         let base = sql(r.get::<_, u64>(0))? * CHUNK;
         let data = sql(r.get_ref(1))?.as_blob().map_err(|_| Error::Io)?;
         let start = offset.max(base);
@@ -478,7 +551,7 @@ fn read_chunks(db: &Connection, node: Node, offset: u64, bytes: &mut [u8]) -> Re
                 .copy_from_slice(&data[(start - base) as usize..(stop - base) as usize]);
         }
     }
-    Ok(())
+    check()
 }
 
 fn node_stat(db: &Connection, node: Node, include_unlinked: bool) -> Result<Stat> {

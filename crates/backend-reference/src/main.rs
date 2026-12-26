@@ -1,11 +1,24 @@
-use backend_reference::{EditError, Editor, Reference, create_demo};
+use backend_reference::{
+    EditError, Editor, OperationControl, Reference, compare_at_controlled, create_demo,
+};
 use fs_core::{Error, Kind, MAX_IO, PAGE, ROOT, Result, Session};
-use rustix::fs::{Mode, OFlags};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    fs::{FileType, Mode, OFlags},
+    io::Errno,
+};
 use std::{
     env,
     ffi::OsString,
     io::{self, Read, Write},
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
     path::Path,
+    process::ExitCode,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 fn cat(s: &mut Session<Reference>, path: &[u8]) -> Result<()> {
@@ -40,7 +53,10 @@ backend-reference cat|mkdir|rm|rmdir DIRECTORY PATH
 backend-reference put DIRECTORY PATH < INPUT
 backend-reference write DIRECTORY PATH OFFSET < INPUT
 backend-reference truncate DIRECTORY PATH SIZE
-backend-reference mv DIRECTORY SOURCE DESTINATION [--replace]";
+backend-reference mv DIRECTORY SOURCE DESTINATION [--replace]
+backend-reference import DIRECTORY SOURCE_DIRECTORY DESTINATION [--timeout-ms MILLISECONDS]
+backend-reference export DIRECTORY PATH DESTINATION_DIRECTORY [--timeout-ms MILLISECONDS]
+backend-reference diff LEFT_DIRECTORY RIGHT_DIRECTORY [--metadata] [--path PATH] [--timeout-ms MILLISECONDS]";
 
 fn modify(
     command: &str,
@@ -95,9 +111,175 @@ fn modify(
     Ok(())
 }
 
-fn main() -> std::result::Result<(), EditError> {
-    let args: Vec<_> = env::args_os().collect();
-    let command = args.get(1).and_then(|a| a.to_str()).unwrap_or("");
+fn open_directory(path: &Path) -> Result<OwnedFd> {
+    rustix::fs::open(
+        path,
+        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| Error::Denied)
+}
+
+#[derive(Default)]
+struct BulkOptions<'a> {
+    metadata: bool,
+    path: Option<&'a [u8]>,
+    timeout: Option<Duration>,
+}
+
+fn bulk_options<'a>(command: &str, mut options: &'a [OsString]) -> Result<BulkOptions<'a>> {
+    let mut parsed = BulkOptions::default();
+    while !options.is_empty() {
+        options = match options {
+            [option, value, rest @ ..] if option == "--timeout-ms" && parsed.timeout.is_none() => {
+                let milliseconds = value
+                    .to_str()
+                    .and_then(|n| n.parse().ok())
+                    .ok_or(Error::Invalid)?;
+                parsed.timeout = Some(Duration::from_millis(milliseconds));
+                rest
+            }
+            [option, rest @ ..]
+                if command == "diff" && option == "--metadata" && !parsed.metadata =>
+            {
+                parsed.metadata = true;
+                rest
+            }
+            [option, value, rest @ ..]
+                if command == "diff" && option == "--path" && parsed.path.is_none() =>
+            {
+                parsed.path = Some(value.as_encoded_bytes());
+                rest
+            }
+            _ => return Err(Error::Invalid),
+        };
+    }
+    Ok(parsed)
+}
+
+fn run_bulk(
+    command: &str,
+    args: &[OsString],
+    cancelled: Arc<AtomicBool>,
+) -> std::result::Result<u8, EditError> {
+    let count = if command == "diff" { 2 } else { 3 };
+    let parsed = args
+        .get(count..)
+        .ok_or(Error::Invalid)
+        .and_then(|options| bulk_options(command, options));
+    let options = parsed.inspect_err(|_| eprintln!("{USAGE}"))?;
+    let deadline = options
+        .timeout
+        .map(|timeout| Instant::now().checked_add(timeout).ok_or(Error::TooLarge))
+        .transpose()?;
+    let control = OperationControl::new(cancelled, deadline);
+    control.check()?;
+    match command {
+        "diff" => Ok(u8::from(diff(&args[0], &args[1], &options, &control)?)),
+        "import" => {
+            let source = open_directory(Path::new(&args[1]))?;
+            let volume = open_directory(Path::new(&args[0]))?;
+            let mut editor = Editor::open_controlled(volume, &control)?;
+            let outcome =
+                editor.import_tree_controlled(source, args[2].as_encoded_bytes(), &control);
+            let checkpoint = editor.finish();
+            if outcome == Err(Error::Cancelled.into()) {
+                checkpoint?;
+                return Err(Error::Cancelled.into());
+            }
+            outcome?;
+            checkpoint.inspect_err(|_| {
+                eprintln!("The edit committed. Run sync to retry the checkpoint.")
+            })?;
+            Ok(0)
+        }
+        "export" => {
+            let volume = open_directory(Path::new(&args[0]))?;
+            Reference::open_controlled(volume, &control)?.export_tree_controlled(
+                args[1].as_encoded_bytes(),
+                Path::new(&args[2]),
+                &control,
+            )?;
+            Ok(0)
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn diff(
+    left: &OsString,
+    right: &OsString,
+    options: &BulkOptions<'_>,
+    control: &OperationControl,
+) -> Result<bool> {
+    let left_dir = open_directory(Path::new(left))?;
+    let right_dir = open_directory(Path::new(right))?;
+    let a = rustix::fs::fstat(&left_dir).map_err(|_| Error::Io)?;
+    let b = rustix::fs::fstat(&right_dir).map_err(|_| Error::Io)?;
+    let left = Reference::open_controlled(left_dir, control)?;
+    // Two names for the very same directory must not acquire its lock twice.
+    let right = if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino) {
+        None
+    } else {
+        Some(Reference::open_controlled(right_dir, control)?)
+    };
+    let stdout = io::stdout();
+    let fd = stdout.as_fd();
+    let stat = rustix::fs::fstat(fd).map_err(|_| Error::Io)?;
+    let sink = DiffOutput {
+        fd,
+        control,
+        pipe: FileType::from_raw_mode(stat.st_mode) == FileType::Fifo,
+    };
+    compare_at_controlled(
+        &left,
+        right.as_ref().unwrap_or(&left),
+        options.path.unwrap_or(b"."),
+        options.metadata,
+        io::BufWriter::new(sink),
+        control,
+    )
+}
+
+struct DiffOutput<'a> {
+    fd: BorrowedFd<'a>,
+    control: &'a OperationControl,
+    pipe: bool,
+}
+
+impl Write for DiffOutput<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.flush()?;
+        if !self.pipe || bytes.is_empty() {
+            return Ok(rustix::io::write(self.fd, bytes)?);
+        }
+        let mut fds = [PollFd::from_borrowed_fd(self.fd, PollFlags::OUT)];
+        let interval = Timespec {
+            tv_sec: 0,
+            tv_nsec: 20_000_000,
+        };
+        loop {
+            self.flush()?;
+            match poll(&mut fds, Some(&interval)) {
+                Ok(0) | Err(Errno::INTR) => continue,
+                Err(error) => return Err(error.into()),
+                Ok(_) => {
+                    self.flush()?;
+                    // Use the POSIX minimum PIPE_BUF after waiting for writable space.
+                    return Ok(rustix::io::write(self.fd, &bytes[..bytes.len().min(512)])?);
+                }
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.control
+            .check()
+            .map_err(|_| io::ErrorKind::TimedOut.into())
+    }
+}
+
+fn run(command: &str, args: &[OsString]) -> std::result::Result<(), EditError> {
     let valid = match command {
         "demo" | "check" | "sync" => args.len() == 3,
         "cat" | "put" | "mkdir" | "rm" | "rmdir" => args.len() == 4,
@@ -113,12 +295,7 @@ fn main() -> std::result::Result<(), EditError> {
     if command == "demo" {
         create_demo(path)?;
     }
-    let dir = rustix::fs::open(
-        path,
-        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|_| Error::Denied)?;
+    let dir = open_directory(path)?;
     if !matches!(command, "demo" | "check" | "cat") {
         return modify(command, dir, &args[3..]);
     }
@@ -146,4 +323,42 @@ fn main() -> std::result::Result<(), EditError> {
     }
     println!("committed_seq={}", s.barrier()?);
     Ok(())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<_> = env::args_os().collect();
+    let command = args.get(1).and_then(|a| a.to_str()).unwrap_or("");
+    if matches!(command, "import" | "export" | "diff") {
+        let failure = ExitCode::from(if command == "diff" { 2 } else { 1 });
+        let cancelled = Arc::new(AtomicBool::new(false));
+        for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+            if let Err(error) = signal_hook::flag::register(signal, cancelled.clone()) {
+                eprintln!("Error: {error}");
+                return failure;
+            }
+        }
+        return match run_bulk(command, &args[2..], cancelled.clone()) {
+            Ok(status) => ExitCode::from(status),
+            Err(EditError::Volume(Error::Cancelled)) => {
+                if cancelled.load(Ordering::Relaxed) {
+                    eprintln!("Error: Cancelled");
+                    ExitCode::from(130)
+                } else {
+                    eprintln!("Error: Deadline exceeded");
+                    ExitCode::from(124)
+                }
+            }
+            Err(error) => {
+                eprintln!("Error: {error:?}");
+                failure
+            }
+        };
+    }
+    match run(command, &args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error:?}");
+            ExitCode::FAILURE
+        }
+    }
 }

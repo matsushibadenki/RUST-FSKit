@@ -10,7 +10,14 @@
 | P1 | 🟢 [Done] | Rust共通コア、C ABI、SQLite読取、CLI、FSKitのプロセス内試験、Linux low-level APIの要求・応答試験 |
 | P1 | 🟢 [Done] | Linuxのreaddirplusで属性を一括取得。ページの再開、パックできなかった項目・返信失敗時の参照解放、読み取り専用セッション異常時の排他解除を検証 |
 | P1 | 🟢 [Done] | FSKitとlibfuse3でキャッシュ中のノード世代の衝突を拒否。Linuxのinode表を項目数に応じて拡張 |
-| P1 | 🟠 [Next] | 選定した形式の読取バックエンド、旧版とのバイト比較、要求の期限と取消処理の拡充 |
+| P1 | 🟢 [Done] | 参照ボリューム間の階層・表示名・ファイル内容とメタデータを比較する読み取り専用CLI。疎ファイルにも対応 |
+| P1 | 🟢 [Done] | `import` でA02・A03の比較用ディレクトリを参照ボリュームへ一括取り込み。疎ファイル、時刻、名前を保持し、取り込みエラー時は全件取り消し |
+| P1 | 🟢 [Done] | `export` と `diff --path` を実装。参照ボリュームとホスト間の往復で4 GiB超の疎ファイル、表示名、権限、時刻を照合 |
+| P1 | 🟢 [Done] | `import` と `export` で拡張属性を転送。ファイルとディレクトリの空の値・バイナリ値を `diff --metadata` で照合 |
+| P1 | 🟢 [Done] | `import`・`export`・`diff` に期限とシグナルによるキャンセルを接続。中断時の取り消し、一時出力の除去、ロックの解放を検証 |
+| P1 | 🟢 [Done] | FSKitとlibfuse3の読み取り・ディレクトリ列挙に期限と取消処理を追加。中断時の返信と、取り出し時の処理・参照の解放を検証 |
+| P1 | 🟢 [Done] | FSKitとlibfuse3のlookup・属性・拡張属性の読み取りを期限と取消処理に接続。返信できなかったlookupの参照を返却 |
+| P1 | 🟠 [Next] | 選定した形式の読取バックエンド、旧版とのバイト比較 |
 | P1 | ⭕️ [Pending] | A02・A03の旧実装との照合、A07・A10の実機権限と障害試験、A11の24時間負荷 |
 | P2 | 🟢 [Done] | 参照ボリュームを停止中にCLIから編集可能。作成、範囲書き込み、サイズ変更、名前変更・置換、削除、同期、WAL復旧を検証 |
 | P2 | 🟢 [Done] | Rustの書き込みセッションで開いたファイルを保持。削除・置換後の読書き、最後のcloseでの回収、プロセス異常終了後の回収を検証 |
@@ -41,7 +48,63 @@ FSKitとlibfuse3は、OSからの後続要求で使われるIDに、別世代の
 
 2026年12月24日、`make test-mac` と未署名の `make mac-build` が成功した。復元試験では同じマウントの記録を受理し、取り外し済み、同じパスにある別媒体、別の起動セッションの記録を拒否した。Linuxでは10万件のinode保持と解放、世代衝突時のLOOKUP・READDIRPLUSの拒否、`make linux-mount-test` の実マウント回帰を確認した。短縮版のSIGKILL回帰試験も20回すべて通過した。 [復元試験](../tests/MountRecordTest.swift) · [Linuxのプロトコル試験](../tests/fuse.c)
 
-並列読取を検討する際は、通常I/Oの連続・ランダム読みと大量項目の列挙を計測し、inode表の探索、キュー待ち、SQLiteの読取を区別する。移植元が確定した段階で、フォーマット間で共通に必要となる読み取り処理と、A02・A03の比較用データ作成ツールの範囲を決める。
+並列読取を検討する際は、通常I/Oの連続・ランダム読みと大量項目の列挙を計測し、inode表の探索、キュー待ち、SQLiteの読取を区別する。移植元が確定した段階で、フォーマット間で共通に必要な読取処理を決め、`import` と `diff` で採取したA02・A03のデータを照合する。
+
+### 参照ボリューム間の差分検証
+
+`backend-reference diff` は、ディレクトリを分割列挙し、正規化した名前で項目を対応づけて表示名の違いも検出する。ファイル内容は割当済みチャンクを順に比較し、未割当領域と明示的なゼロを同じバイト列として扱う。同じ長さで異なる場合は最初の不一致位置を出力する。オプションで権限、atime・mtime、拡張属性の有無と値を照合できる。 [比較実装](../crates/backend-reference/src/compare.rs)
+
+2026年12月26日、macOSとLinuxのCLI試験3件に合格した。260項目を逆順で作ったボリュームの対応づけ、日本語の合成・分解表現、4 GiBを超える疎ファイルでの不一致位置、バイナリ拡張属性、ロック中の拒否を検証し、比較前後のSQLiteファイルが一致することを確認した。`make test-mac`、未署名の `make mac-build`、`make linux-mount-test` も成功した。 [CLI試験](../crates/backend-reference/tests/diff.rs)
+
+### A02・A03の比較用データ取り込み
+
+`backend-reference import` は、通常ファイルとディレクトリを新規の宛先に1トランザクションで作成する。元の名前、権限ビット、atime・mtimeを保持し、ゼロだけのチャンクは格納しない。ホストが `SEEK_DATA` に対応する場合は穴を読み飛ばし、未対応の場合は順に読み取る。記述子を基準にたどり、リンク、特殊ファイル、名前の衝突、参照ボリュームの格納ディレクトリ、処理中に検出した入力の変化を拒否する。元データは更新を停止した状態で取り込む。 [取り込み実装](../crates/backend-reference/src/editor/import.rs) · [Linuxのlseek仕様](https://man7.org/linux/man-pages/man2/lseek.2.html)
+
+2026年12月26日、取り込み専用試験はmacOSで2件、Linuxで3件が合格した。4 GiB超の疎ファイルの論理サイズとチャンク境界のデータを保持し、SQLiteファイルは512 KiB未満だった。既存の宛先やリンクは拒否され、Linuxでは合成・分解表現の名前衝突で先に取り込んだ項目も取り消された。`make test-mac`、未署名の `make mac-build`、`make linux-mount-test` が成功した。Linuxの実マウントでは、分解形の表示名、合成形での検索、4 GiB超の位置からEOFまでの読取とナノ秒精度の時刻を確認した。 [CLI試験](../crates/backend-reference/tests/import.rs) · [Linux実マウント試験](../tests/mount_linux.py)
+
+macOSのデバッグビルドで空ファイル10万件を2つのボリュームに取り込み、各ボリュームに10万件を1回のコミットで追加できた。`diff` の照合結果は差分0件だった。今回の1回の計測では取り込みは各48.14秒と50.03秒、照合は44.03秒だった。Linuxの既存の強制終了回帰試験も20/20回合格した。移植元とのA02・A03の照合は、移植元の確定後に行う。 [強制終了試験](../tests/mount_linux_crash.py)
+
+### A02・A03の書き出しと往復検証
+
+`backend-reference export` は参照ボリュームから割当済みのチャンクを読み、ホスト上の新規ディレクトリに書き出す。出力は一時ディレクトリに作成し、完成後に既存の名前を置き換えずに公開する。書き出し先で保持した権限とatime・mtimeは設定直後に確認する。macOSではディレクトリの列挙を開始するだけでatimeが変わる場合があるため、`import` で取り込み元のルートの時刻を列挙用記述子を開く前に取得するよう修正した。 `diff --metadata --path PATH` は対象のディレクトリ自体を含むサブツリーを照合する。 [書き出し実装](../crates/backend-reference/src/export.rs) · [往復試験](../crates/backend-reference/tests/export.rs)
+
+2026年12月26日、macOS 27.3（arm64）とLinux Docker（aarch64）で書き出し試験が各2件合格した。`import` → `export` → `import` を実行し、合成形と分解形の日本語名、絵文字、ファイルとディレクトリの権限、ナノ秒精度のatime・mtime、4 GiB超の疎ファイルを `diff --metadata --path capture` で照合した。両環境とも終了コード0で差分は0件。混在データを持つ疎ファイルの割当は4 MiB未満で、`SEEK_DATA` は1 GiBの位置から4 GiB以降まで読み飛ばした。全域が穴のファイルは割当0ブロックだった。4 GiB超の位置にある1バイトを変更すると、差分がその位置を報告した。既存の宛先とシンボリックリンクの保持、途中で失敗した際の一時出力の除去、書き出し前後のSQLiteファイルの一致も確認した。 [試験コード](../crates/backend-reference/tests/export.rs)
+
+macOSの `make test-mac` と、Linuxの `make linux-mount-test` によるlibfuse3実マウントの回帰試験も成功した。 [Linux実マウント試験](../tests/mount_linux.py)
+
+### 拡張属性の取り込み・書き出し
+
+`import` は開いているファイルとディレクトリの記述子から属性を読み、既存のSQLiteトランザクション内で保存する。Linuxでは `user.*` を、macOSでは既存の参照形式で対応する名前を転送する。`export` は公開前に属性を設定して値を再読取し、出力先で対応できない属性がある場合は公開を中止する。空の値は属性が存在する状態として保持する。 [転送実装](../crates/backend-reference/src/xattr/host.rs) · [Linuxの属性名前空間](https://man7.org/linux/man-pages/man7/xattr.7.html)
+
+2026年12月26日、macOS 27.3（arm64）とLinux Docker（aarch64）で試験が各3件合格した。ファイル、読み取り専用ファイル、ディレクトリの空の値と、NULや `0xff` を含むバイナリ値を `import` → `export` → `import` で転送した。ホスト上の書き出し結果も直接読み、両環境で `diff --metadata --path capture` が終了コード0、差分0件となった。空の属性を削除すると `xattr-only-left`、バイナリ値を変更すると `xattr-value` が報告された。macOSでは通常のDarwin属性名も往復し、64 KiBを超える値で取り込み全体が取り消された。LinuxではDarwin固有名の書き出しを拒否し、出力先が作られないことを確認した。 [往復・拒否試験](../crates/backend-reference/tests/export.rs)
+
+`make test-mac` と `make linux-mount-test` が成功した。Linuxの実マウントでは、取り込んだディレクトリの空の属性値とファイルのバイナリ属性値を一般ユーザーから読み取れた。 [Linux実マウント試験](../tests/mount_linux.py)
+
+### CLI一括処理の期限とキャンセル
+
+`import`・`export`・`diff` は、単調時計に基づく `--timeout-ms` と `SIGINT`・`SIGTERM` に対応する。ボリュームの整合性検証中はSQLiteのプログレスハンドラで期限とキャンセルを確認する。一括処理では項目、データチャンク、拡張属性ごとに確認し、取り込みのコミットと書き出しの公開直前にも確認する。SQLiteのロールバックやチェックポイント、書き出し用の一時ディレクトリの削除は完了させてからロックを解放する。`diff` は出力先のパイプが詰まっても期限を確認する。 [CLI実装](../crates/backend-reference/src/main.rs) · [SQLiteのプログレスハンドラ](https://www.sqlite.org/c3ref/progress_handler.html)
+
+2026年12月26日、macOS 27.3（arm64）とLinux Docker（aarch64）の6,000ファイル試験で、3コマンドを処理途中のシグナルで中断した。`import` と `export` は処理途中で期限を超過する場合も検証した。`import` は未コミットのWALページが書かれた後に中断し、元のSQLiteファイルとバイト単位で一致した。WAL・SHMを残さず、再オープンできた。`export` は一時ディレクトリにファイルが作られた後に中断し、宛先と一時出力のどちらも残らなかった。`diff` は差分の出力開始後に中断し、別の試験では出力パイプを満杯にした状態で期限超過を確認した。いずれも両ボリュームを直後に再オープンできた。終了コードはシグナルで `130`、期限超過で `124` だった。 [キャンセル試験](../crates/backend-reference/tests/cancel.rs)
+
+最終版のキャンセル試験は両環境で各2件が合格した。macOSの `make test-mac` とLinuxの `make linux-mount-test` による結合・実マウント回帰試験も成功した。
+
+### マウント経由の読み取り・列挙の期限とキャンセル
+
+ABI 1.6の読み取り・列挙は、アダプターが所有する取消状態と期限を同期コールバックで確認する。期限は既定30秒で、データチャンクや列挙ページの境界でも確認する。libfuse3は中断通知を読み取れるよう複数の受信スレッドを使い、SQLiteとinode表の操作を直列化する。送れなかった `readdirplus` の参照は、未パック分とパック済みの両方を返却する。FSKitはSwiftタスクの取消を要求へ伝え、取り出し時に読取受付を止めてキューを排出してから参照を解放する。 [C ABI](../include/fs_core.h) · [FUSE中断仕様](https://docs.kernel.org/filesystems/fuse/fuse.html) · [FSKit実装](../macos/Extension/Core.swift)
+
+2026年12月26日、macOS 27.3（arm64）の `make test-mac` に合格した。C ABI試験では、期限切れの読取は返却件数0となり、取り消された列挙は参照を取得しなかった。Swiftのプロセス内試験では読取タスクの取消、列挙の期限超過、列挙中に取り出し処理を開始した場合のキュー排出と項目参照の解放を確認した。アンロード相当のクローズ後にボリュームを開き直せた。署名済みmacOS実機試験は引き続き保留。 [C ABI試験](../tests/abi.c) · [Swift結合試験](../tests/Bridge.swift)
+
+同日、Linux Docker（aarch64）では一般ユーザーで実マウントし、同期読み取りと `readdirplus` に対するカーネルの中断通知、`readdir` の期限切れ、読み書きマウントの読取中にサーバーを終了した場合を検証した。列挙の中断は項目参照の取得後に発生させ、返信に使われなかった参照を破棄した。通常の取消・期限超過後は要求を再試行でき、全4ケースでアンマウント後に残留WAL・SHMがなく、ボリュームを再オープンできた。同期読取の試験では、先読み由来の非同期要求と区別するために専用バイナリで直接読み取りを指定した。 [実マウント試験](../tests/mount_control.py) · [Linuxの中断通知](https://docs.kernel.org/filesystems/fuse/fuse.html)
+
+最終版のアダプターでLinux実マウントの既存回帰試験も通過した。書き込み・置換時に `SIGKILL` する短縮回帰試験はLinux 7.0.14-linuxkitで20/20回が合格し、実マウント41回を確認した。 [実マウント回帰](../tests/mount_linux.py) · [強制終了試験](../tests/mount_linux_crash.py)
+
+### lookup・属性取得・拡張属性の期限とキャンセル
+
+ABI 1.7でlookup、属性取得、拡張属性の取得・一覧を既存の読取要求の取消状態に接続した。Rustはlookupの参照取得直前と、属性を返す直前に取消を確認する。拡張属性一覧は行ごとにも確認する。アダプターが参照を取得した後、返信前に中断したときは、その要求が取得した1件を返却する。FSKitのlookupは `tryReclaim` と同じキューで返信し、コールバック式の入口では期限と取り出し時の取消を扱う。非同期の属性取得と拡張属性取得はSwiftタスクの取消にも応じる。 [C ABI](../include/fs_core.h) · [FSKitのlookup](https://developer.apple.com/documentation/fskit/fsvolume/handler/lookupitem%28named%3Ain%3Acontext%3Areplyhandler%3A%29) · [libfuseの中断API](https://libfuse.github.io/doxygen/fuse__lowlevel_8h.html)
+
+2026年12月26日、Linux Docker（aarch64）の実マウントで、lookupのクライアント中断とサーバー終了、属性取得の期限切れ、拡張属性取得の中断と一覧の期限切れを検証した。lookupは参照取得後に停止させ、どちらの中断経路でもキャッシュ参照数が0に戻った。新規5ケースすべてで取り出し後にWAL・SHMが残らず、再オープンできた。従来の実マウント回帰と、C ABI・libfuse3プロトコル試験も通過した。 [実マウント試験](../tests/mount_control.py) · [C ABI試験](../tests/abi.c)
+
+同日、macOS 27.3（arm64）の `make test-mac` に合格した。C ABIで中断されたlookupが参照を取得せず、属性・拡張属性の中断・期限超過時に出力を返さないことを確認した。Swift結合試験では属性取得の期限切れ、取得中の拡張属性タスクの取消、参照取得後に取り出されたlookupを検証した。他のlookupが保持していた参照は返信失敗時点で維持され、取り出しで解放された。アンロード相当のクローズ後にボリュームを開き直せた。署名済みmacOS実機試験は引き続き保留。 [Swift結合試験](../tests/Bridge.swift)
 
 ## 検証記録
 

@@ -1,4 +1,4 @@
-"""Run P2 through the Linux kernel on an isolated disposable reference volume."""
+"""Test import and P2 through the Linux kernel on a disposable reference volume."""
 import ctypes
 import errno
 import os
@@ -181,6 +181,24 @@ def main():
         source, mountpoint = root / "volume", root / "mount"
         mountpoint.mkdir(mode=0o700)
         subprocess.run(["target/debug/backend-reference", "demo", source], check=True)
+        fixture = root / "fixture"
+        fixture.mkdir()
+        name = "カ\u3099📁"
+        sparse = fixture / name
+        sparse_offset = (1 << 32) + 65535
+        with sparse.open("wb") as stream:
+            stream.seek(sparse_offset)
+            stream.write(b"imported")
+            stream.truncate(sparse_offset + 12)
+        imported_tag = b"user.rustfskit.imported"
+        os.setxattr(fixture, imported_tag, b"")
+        os.setxattr(sparse, imported_tag, b"import\0\xff\x80")
+        imported_times = (1_700_000_000_123_456_789, 1_700_000_100_987_654_321)
+        os.utime(sparse, ns=imported_times)
+        subprocess.run(
+            ["target/debug/backend-reference", "import", source, fixture, "captured"],
+            check=True,
+        )
         process = None
 
         def mount(writable=True):
@@ -202,6 +220,16 @@ def main():
         try:
             mount()
             assert os.statvfs(mountpoint).f_bavail > 0
+            imported = mountpoint / "captured" / "ガ📁"
+            assert os.listdir(imported.parent) == [name]
+            st = imported.stat()
+            assert st.st_size == sparse_offset + 12
+            assert (st.st_atime_ns, st.st_mtime_ns) == imported_times
+            assert os.getxattr(imported.parent, imported_tag) == b""
+            assert os.getxattr(imported, imported_tag) == b"import\0\xff\x80"
+            with imported.open("rb") as stream:
+                stream.seek(sparse_offset - 1)
+                assert stream.read() == b"\0imported\0\0\0\0"
             timestamp_path = mountpoint / "timestamps"
             expected_times = timestamp_smoke(timestamp_path)
             concurrent_directory_smoke(mountpoint / "concurrent")

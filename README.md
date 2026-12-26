@@ -36,6 +36,51 @@ target/debug/backend-reference cat target/hello-volume notes/message.txt
 - 各変更は排他ロック下のSQLiteトランザクションで確定します。書き込み接続ではWALと `synchronous=FULL` を使い、CLI終了時にチェックポイントを行います。チェックポイントだけが失敗した場合は、編集を再実行せず `sync DIRECTORY` を実行してください。異常終了後も `sync` で参照ボリュームのWALを検証して再開できます。 [SQLite WAL](https://www.sqlite.org/wal.html)
 - 名前変更・削除の前に開いたハンドルからは、以前と同じファイルを読み書きできます。マウント中の参照ボリュームをCLIから同時に編集することはできません。
 
+### 比較用データの一括取り込み
+
+```sh
+target/debug/backend-reference import target/hello-volume ./fixture notes/capture
+```
+
+`import DIRECTORY SOURCE_DIRECTORY DESTINATION` は、取り出し済みの参照ボリュームにローカルディレクトリを取り込みます。ボリューム内の宛先には新しい相対パスを指定します。親ディレクトリは事前に作成してください。
+
+通常ファイルとディレクトリの表示名、内容、権限ビット、atime・mtime、対応する拡張属性をコピーします。疎ファイルの長さを保持し、ゼロだけのチャンクは格納しません。シンボリックリンク、特殊ファイル、正規化後の名前の衝突、既存の宛先を検出すると取り込み全体を取り消します。所有者、ACL、ハードリンクの共有関係は取り込み対象外です。取り込み中は元データへの更新を止めてください。
+
+### 書き出しと往復検証
+
+```sh
+target/debug/backend-reference export target/hello-volume notes/capture target/exported-fixture
+target/debug/backend-reference demo target/roundtrip-volume
+target/debug/backend-reference mkdir target/roundtrip-volume notes
+target/debug/backend-reference import target/roundtrip-volume target/exported-fixture notes/capture
+target/debug/backend-reference diff target/hello-volume target/roundtrip-volume --metadata --path notes/capture
+```
+
+`export DIRECTORY PATH DESTINATION_DIRECTORY` は、取り出し済みの参照ボリュームから、ホスト上の新規ディレクトリへ書き出します。`PATH` に `.` を指定するとボリューム全体を書き出します。出力先の親ディレクトリは事前に作成してください。
+
+書き出しは疎ファイルの論理サイズと内容、ファイルとディレクトリの権限ビット、ナノ秒精度のatime・mtime、対応する拡張属性を保持します。所有者とACLは対象外です。書き出し先で名前が衝突したり時刻の精度を保持できなかったりした場合は失敗し、既存の宛先は置き換えません。再取り込みで元のatimeを比較する場合は、間に書き出したファイルやディレクトリの内容を読み出さずに実行してください。
+
+拡張属性はLinuxの `user.*` と、macOSで[対応する属性名](#拡張属性)を転送します。空の値とバイナリ値をそのまま保持します。取り込み時は対応する名前だけを読み取り、書き出し先で転送対象の属性を設定できない場合はディレクトリの公開を中止します。1属性の値と1項目の属性名一覧の上限は各64 KiBです。
+
+### 参照ボリュームの差分
+
+```sh
+target/debug/backend-reference diff target/before-volume target/after-volume
+target/debug/backend-reference diff target/before-volume target/after-volume --metadata
+```
+
+両方のボリュームを取り出してから実行します。階層、表示名、項目種別、ファイル長と内容を読み取り専用で照合します。同じ長さのファイルで内容が異なる場合、最初に異なるバイトのオフセットを0始まりで出力します。片側にだけあるディレクトリは、そのディレクトリのパスを報告します。`--metadata` は権限、ナノ秒精度のatime・mtime、通常の拡張属性の名前と値も比較します。
+
+`--path PATH` で両方のボリュームにある同じ相対パスのディレクトリを比較できます。`--metadata` を組み合わせると、そのディレクトリ自体の属性も照合します。差分のパスは指定ディレクトリを起点に表示します。
+
+差分は種類、引用・エスケープ済みのパス、詳細の順にタブ区切りで出力します。終了コードは一致が `0`、差分ありが `1`、比較失敗が `2` です。
+
+### 期限とキャンセル
+
+`import`・`export`・`diff` の末尾に `--timeout-ms 30000` を指定すると、ボリュームを開く前から30秒の期限を計ります。`Ctrl-C`（`SIGINT`）と `SIGTERM` でも中断できます。期限超過は終了コード `124`、シグナルによるキャンセルは `130` です。
+
+中断時は `import` のトランザクションを取り消し、`export` の一時出力を削除してからボリュームのロックを解放します。コミットや公開の直前まで中断を受け付け、開始済みの確定処理と後片付けは完了を優先します。待機中のOS呼び出しが戻るまで、中断に時間がかかる場合があります。`diff` の差分は順次出力されるため、出力を完全な比較結果として扱うには正常終了コード `0` または `1` を確認してください。
+
 ## macOS 27 / Apple Silicon
 
 Xcode 27、XcodeGen、Rustを使用します。検証ホストはAppKitのメニューバーアプリです。英語、日本語、简体中文のメニューを収録しています。
@@ -59,7 +104,7 @@ make mac-build
 
 ## Linux
 
-Rust、Cコンパイラ、pkg-config、libfuse3-dev、fuse3が必要です。`/dev/fuse` が使用可能な環境で、一般ユーザーとして次を実行します。マウント先には新しい空ディレクトリを使用してください。
+Rust、Cコンパイラ、pkg-config、libfuse3-devとfuse3（3.12以降）が必要です。`/dev/fuse` が使用可能な環境で、一般ユーザーとして次を実行します。マウント先には新しい空ディレクトリを使用してください。
 
 ```sh
 make linux
@@ -75,7 +120,7 @@ cat target/linux-mount/hello.txt
 fusermount3 -u target/linux-mount
 ```
 
-`make linux-test` はDocker内でRust、C ABI、libfuse3のプロトコル試験を実行します。マウント権限やデバイスの追加は不要です。実装はシングルスレッドで読み取り専用です。カーネルが対応していれば `readdirplus` で名前と属性を一括取得します。 [libfuseのreaddirplus仕様](https://libfuse.github.io/doxygen/structfuse__lowlevel__ops.html)
+`make linux-test` はDocker内でRust、C ABI、libfuse3のプロトコル試験を実行します。マウント権限やデバイスの追加は不要です。マウントは既定で読み取り専用です。カーネルが対応していれば `readdirplus` で名前と属性を一括取得します。libfuseは処理中の要求への中断を受信できるよう複数の受信スレッドを使い、SQLiteとinode表へのアクセスは直列に処理します。 [libfuseの要求・列挙API](https://libfuse.github.io/doxygen/fuse__lowlevel_8h.html)
 
 ### 実験的な読み書きマウント
 
@@ -92,6 +137,12 @@ macOSではホストに `com.apple.developer.fskit.mount`、拡張側に `com.ap
 - アクセス時刻（atime）と更新時刻（mtime）を、ナノ秒精度で個別に変更できます。Linuxの `utimensat` では現在時刻と変更省略も指定できます。ctimeは変更時に更新されます。読み取りに伴うatimeの自動更新と作成時刻の変更は対象外です。 [Linuxの時刻変更仕様](https://man7.org/linux/man-pages/man2/utimensat.2.html)
 - 参照ボリュームの形式v2は、atimeと親・子IDの索引を追加します。既存のv1は読み取り専用でそのまま開けます。読み書きで開くと、整合性検査後にSQLiteトランザクションでv2へ更新し、初期atimeを既存のmtimeから設定します。v1専用の旧ビルドで同じボリュームを開く予定がある場合は、更新前のコピーを保管してください。
 - Linuxのv2ボリュームは、inode ID順に列挙します。再開位置のinodeが削除されても、次のIDから継続します。`readdir` と `readdirplus` は同じ位置を使います。列挙中に変更されなかった項目は一度ずつ返ります。追加・削除・移動された項目の見え方は変更のタイミングに依存します。 [libfuseのディレクトリ列挙仕様](https://libfuse.github.io/doxygen/structfuse__lowlevel__ops.html)
+
+### マウントの読み取り要求の期限
+
+FSKitとlibfuse3の読み取り、ディレクトリ列挙、lookup、属性取得、拡張属性の取得・一覧には、アダプターが要求を受け付けてから既定で30秒の期限があります。Linuxでは `rustfs --request-timeout-ms 10000 SOURCE MOUNTPOINT` のように変更できます。期限超過は `ETIMEDOUT`、中断はLinuxで `EINTR`、FSKitで `ECANCELED` として返します。
+
+中断はデータチャンク、列挙ページ、拡張属性一覧の各行、返信の境界で確認します。実行中のOS入出力は呼び出しが戻った時点で確認します。未送信のlookupや `readdirplus` の参照は返却します。Linuxではセッション終了で残りの参照とファイルハンドルを解放します。FSKitでは取り出しを開始すると新規受付を止め、キューを排出して参照を解放し、アンロードでボリュームを閉じます。FSKitの非同期メソッドはSwiftタスクの取消にも応じ、コールバック式のlookupは期限と取り出し時の取消に応じます。
 
 ### 拡張属性
 
@@ -131,7 +182,7 @@ FSKitの評価用ブロック経路では、FAT16の認識・ロード・読み�
 | [fs-core](crates/fs-core/src/lib.rs) | ボリューム単位のセッション、世代、名前、参照、範囲検査、同期 |
 | [backend-reference](crates/backend-reference/src/lib.rs) | SQLite、整合性検査、索引による分割列挙、64 KiB単位のチャンクと穴の読み取り |
 | [backend-fat16](crates/backend-fat16/src/lib.rs) | 評価用FAT16イメージの割当解析と直接読取用の物理範囲 |
-| [fs-ffi](crates/fs-ffi/src/lib.rs) / [ヘッダー](include/fs_core.h) | ボリュームID、表示名・属性、一覧取得、列挙時の参照取得、異常終了時の解放、更新操作と書き込みセッション、拡張属性、ABI 1.5の時刻・Linux列挙 |
+| [fs-ffi](crates/fs-ffi/src/lib.rs) / [ヘッダー](include/fs_core.h) | ボリュームID、属性・一覧、参照とファイルハンドルの管理、読み書き、拡張属性、時刻、ABI 1.7の読取系要求の中断 |
 | [Extension](macos/Extension/Volume27.swift) / [Host](macos/Host/MountController.swift) | FSItem管理、読み取り、マウント要求と取り出し |
 | [adapter-fuse3](crates/adapter-fuse3/main.c) | Linuxのコールバック、inodeとopen参照、エラー変換 |
 | [試験](crates/backend-reference/tests/snapshot.rs) / [結合試験](tests) | 10万件の列挙、4 GiB超の疎ファイル、別プロセスとの排他、異常入力、Swift・C・libfuse3経路 |

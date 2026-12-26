@@ -8,8 +8,14 @@
 _Static_assert(sizeof(fs_stat_v1) == 40, "stat layout");
 _Static_assert(sizeof(fs_entry_v1) == 328, "entry layout");
 
+struct stop_after { unsigned remaining; int32_t status; };
+static int32_t stop(void *context) {
+    struct stop_after *stop = context;
+    return --stop->remaining ? FS_OK : stop->status;
+}
+
 int main(int argc, char **argv) {
-    assert(argc == 2 && fs_abi_version() == 0x10005);
+    assert(argc == 2 && fs_abi_version() == 0x10007);
     int fd = open(argv[1], O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     assert(fd >= 0);
     fs_session *s = NULL, *second = NULL;
@@ -27,6 +33,38 @@ int main(int argc, char **argv) {
     assert(fs_stat_node_v1(s,other,root,&stat) == FS_STALE);
     assert(fs_stat_node_v1(s,r,root,&stat) == FS_OK && stat.kind == 2);
     assert(fs_close_v1(&s) == FS_BUSY && s);
+    fs_entry_v2 timed_entry;
+    uint32_t timed_count = 99;
+    struct stop_after cancel = {3, FS_CANCELLED};
+    r.request_id++;
+    assert(fs_list_linux_controlled_v1(s,r,root,0,1,&timed_entry,1,&timed_count,
+                                      (fs_read_control_v1){stop,&cancel}) == FS_CANCELLED);
+    assert(!timed_count && !cancel.remaining);
+    cancel = (struct stop_after){3, FS_CANCELLED};
+    timed_entry.entry.stat.node.id = 99;
+    r.request_id++;
+    assert(fs_lookup_controlled_v1(s,r,root,(const uint8_t *)"hello.txt",9,&timed_entry,
+                                   (fs_read_control_v1){stop,&cancel}) == FS_CANCELLED);
+    assert(!timed_entry.entry.stat.node.id && !cancel.remaining);
+    r.request_id++;
+    assert(fs_forget_v1(s,r,(fs_node){2,1},1) == FS_STALE);
+    struct stop_after expired = {3, FS_TIMED_OUT};
+    r.request_id++;
+    assert(fs_stat_controlled_v1(s,r,root,&timed_entry,
+                                 (fs_read_control_v1){stop,&expired}) == FS_TIMED_OUT);
+    assert(!timed_entry.entry.stat.node.id && !expired.remaining);
+    expired = (struct stop_after){3, FS_TIMED_OUT};
+    timed_count = 99;
+    r.request_id++;
+    assert(fs_list_xattrs_controlled_v1(s,r,root,FS_XATTR_DARWIN,NULL,0,&timed_count,
+                                        (fs_read_control_v1){stop,&expired}) == FS_TIMED_OUT);
+    assert(!timed_count && !expired.remaining);
+    cancel = (struct stop_after){1, FS_CANCELLED};
+    timed_count = 99;
+    r.request_id++;
+    assert(fs_get_xattr_controlled_v1(s,r,root,FS_XATTR_DARWIN,(const uint8_t *)"user.test",9,
+                                       NULL,0,&timed_count,(fs_read_control_v1){stop,&cancel}) == FS_CANCELLED);
+    assert(!timed_count && !cancel.remaining);
     fs_entry_v1 e;
     uint64_t version;
     uint32_t count;
@@ -41,6 +79,11 @@ int main(int argc, char **argv) {
     r.request_id++;
     assert(fs_read_at_v1(s,r,stat.node,6,buf,sizeof buf,&count) == FS_OK);
     assert(count == 17 && !memcmp(buf,"from Rust-FSKit!\n",17));
+    struct stop_after deadline = {4, FS_TIMED_OUT};
+    r.request_id++;
+    assert(fs_read_controlled_v1(s,r,stat.node,0,0,buf,sizeof buf,&count,
+                                 (fs_read_control_v1){stop,&deadline}) == FS_TIMED_OUT);
+    assert(!count && !deadline.remaining);
     r.request_id++;
     assert(fs_read_at_v1(s,r,stat.node,UINT64_MAX,buf,1,&count) == FS_TOO_LARGE && !count);
     r.request_id++;

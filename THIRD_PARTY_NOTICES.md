@@ -7,6 +7,7 @@ Rust-FSKitの独自コードと文書にはMITライセンスを適用します�
 | libfuse3 | Linuxアダプターはシステムの `fuse_lowlevel.h` を参照し、共有ライブラリ `libfuse3.so` に動的リンクします。libfuseの `lib/` と `include/` はLGPL 2.1です。ヘルパー、サンプルなどにはファイルごとの条件を確認してください。 [libfuse LICENSE](https://github.com/libfuse/libfuse/blob/master/LICENSE) |
 | Linux FUSE UAPI | Linuxの結合試験はシステムの `linux/fuse.h` を参照します。上流ではLinuxシステムコール例外付きGPL 2.0またはBSD-2-Clauseが指定されています。 [Linux FUSE UAPIヘッダー](https://github.com/torvalds/linux/blob/master/include/uapi/linux/fuse.h) |
 | SQLite | `libsqlite3-sys` の `bundled` 機能でSQLite本体をビルドします。SQLite本体はパブリックドメインです。Rustのバインディングにはクレート側のライセンスが適用されます。 [SQLite Copyright](https://www.sqlite.org/copyright.html) |
+| signal-hook | 参照ボリュームCLIで `SIGINT` と `SIGTERM` を受け付けるために使用します。MITまたはApache-2.0のデュアルライセンスです。 [signal-hook](https://docs.rs/crate/signal-hook/0.4.6) |
 | Rust依存クレート | 使用バージョンは `Cargo.lock` を参照してください。コンパイル済みの成果物を配布する際は、対象プラットフォームで組み込まれる依存クレートの著作権表示と、選択したライセンスが求める文書を同梱してください。 |
 
 ## FUSE互換機能の実装方針

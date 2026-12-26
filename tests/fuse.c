@@ -49,7 +49,7 @@ static void send_request(struct fuse_session *se, int opcode, uint64_t id,
 }
 
 static void check_node_cache(void) {
-    struct volume v = {0};
+    struct volume v = {.lock=PTHREAD_MUTEX_INITIALIZER};
     struct inode root = {.key={FUSE_ROOT_ID,1}};
     assert(!init_nodes(&v,&root));
     assert(!register_lookup(&v,(fs_node){2,1}));
@@ -78,7 +78,7 @@ static void check_node_cache(void) {
 
 int main(void) {
     check_node_cache();
-    struct volume v = {0};
+    struct volume v = {.lock=PTHREAD_MUTEX_INITIALIZER};
     struct inode root = {.key={1,1}};
     assert(!init_nodes(&v,&root));
     int fd = open("target/demo",O_RDONLY|O_DIRECTORY);

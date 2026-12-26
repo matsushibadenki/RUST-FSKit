@@ -1,7 +1,7 @@
 //! Exclusive reference-volume edits and open files.
 use super::{
-    CHUNK, SELECT, Storage, install_view, list_by_id, list_entries, lookup_entry, node_stat,
-    read_chunks, sql, stat_row, upgrade, validate,
+    CHUNK, OperationControl, SELECT, Storage, install_view, list_by_id, list_entries, lookup_entry,
+    node_stat, read_chunks, sql, stat_row, upgrade, validate_with_control,
 };
 use fs_core::{Entry, Error, Kind, MAX_IO, Node, ROOT, Snapshot, Stat, name_key};
 use rusqlite::{
@@ -16,6 +16,8 @@ use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
+
+mod import;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum EditError {
@@ -111,11 +113,20 @@ impl Editor {
         node: Node,
         namespace: super::XattrNamespace,
     ) -> fs_core::Result<Vec<u8>> {
+        self.list_xattrs_checked(node, namespace, &|| Ok(()))
+    }
+
+    pub fn list_xattrs_checked(
+        &self,
+        node: Node,
+        namespace: super::XattrNamespace,
+        check: &dyn Fn() -> fs_core::Result<()>,
+    ) -> fs_core::Result<Vec<u8>> {
         if self.stopped {
             return Err(Error::Io);
         }
         self.storage.verify_path()?;
-        super::xattr::list(&self.db, node, namespace, true)
+        super::xattr::list_checked(&self.db, node, namespace, true, check)
     }
 
     pub fn change_xattr(
@@ -140,6 +151,11 @@ impl Editor {
     }
 
     pub fn open(dir: impl AsFd) -> Result<Self> {
+        Self::open_controlled(dir, &OperationControl::default())
+    }
+
+    pub fn open_controlled(dir: impl AsFd, control: &OperationControl) -> Result<Self> {
+        control.check()?;
         let storage = Storage::open(dir)?;
         // Identify the format before letting SQLite create recovery sidecars.
         let mut header = [0; 64];
@@ -159,8 +175,8 @@ impl Editor {
         if storage.has_sidecar("-journal")? {
             return Err(Error::Busy.into());
         }
-        storage.has_sidecar("-wal")?;
-        storage.has_sidecar("-shm")?;
+        let had_wal = storage.has_sidecar("-wal")?;
+        let had_shm = storage.has_sidecar("-shm")?;
 
         let mut db = sql(Connection::open_with_flags(
             &storage.path,
@@ -173,7 +189,15 @@ impl Editor {
             PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA checkpoint_fullfsync=ON;
             PRAGMA wal_autocheckpoint=1024; PRAGMA cache_size=-8192;",
         ))?;
-        let (uuid, version) = validate(&db)?;
+        let validated = validate_with_control(&mut db, control);
+        if validated == Err(Error::Cancelled) && !had_wal && !had_shm {
+            // Allow SQLite to remove any sidecars it created while opening a
+            // checkpointed volume. A pending recovery WAL stays untouched.
+            sql(db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false))?;
+            db.close().map_err(|_| Error::Io)?;
+            return Err(Error::Cancelled.into());
+        }
+        let (uuid, version) = validated?;
         if version == 1 {
             upgrade(&mut db)?;
         }
@@ -196,9 +220,18 @@ impl Editor {
         &mut self,
         work: impl FnOnce(&Transaction<'_>, &HashMap<Node, usize>) -> Result<bool>,
     ) -> Result<()> {
+        self.edit_controlled(&OperationControl::default(), work)
+    }
+
+    fn edit_controlled(
+        &mut self,
+        control: &OperationControl,
+        work: impl FnOnce(&Transaction<'_>, &HashMap<Node, usize>) -> Result<bool>,
+    ) -> Result<()> {
         if self.stopped {
             return Err(Error::Io.into());
         }
+        control.check()?;
         self.storage.verify_path()?;
         let tx = sql(self
             .db
@@ -207,7 +240,7 @@ impl Editor {
             if changed {
                 sql(tx.execute("UPDATE volume SET committed_seq=committed_seq+1", []))?;
             }
-            Ok(())
+            control.check().map_err(EditError::from)
         });
         match result {
             Ok(()) => {
@@ -317,6 +350,17 @@ impl Editor {
     }
 
     pub fn read_file(&self, handle: &FileHandle, offset: u64, output: &mut [u8]) -> Result<usize> {
+        self.read_file_checked(handle, offset, output, &|| Ok(()))
+    }
+
+    pub fn read_file_checked(
+        &self,
+        handle: &FileHandle,
+        offset: u64,
+        output: &mut [u8],
+        check: &dyn Fn() -> fs_core::Result<()>,
+    ) -> Result<usize> {
+        check()?;
         if output.len() > MAX_IO {
             return Err(Error::TooLarge.into());
         }
@@ -331,7 +375,7 @@ impl Editor {
         self.storage.verify_path()?;
         let file = node_stat(&self.db, opened.node, true)?;
         let n = file.size.saturating_sub(offset).min(output.len() as u64) as usize;
-        read_chunks(&self.db, opened.node, offset, &mut output[..n])?;
+        read_chunks(&self.db, opened.node, offset, &mut output[..n], check)?;
         Ok(n)
     }
 
@@ -715,8 +759,17 @@ impl Snapshot for Editor {
     }
 
     fn read_exact(&self, node: Node, offset: u64, bytes: &mut [u8]) -> fs_core::Result<()> {
+        self.read_exact_checked(node, offset, bytes, &|| Ok(()))
+    }
+    fn read_exact_checked(
+        &self,
+        node: Node,
+        offset: u64,
+        bytes: &mut [u8],
+        check: &dyn Fn() -> fs_core::Result<()>,
+    ) -> fs_core::Result<()> {
         self.storage.verify_path()?;
-        read_chunks(&self.db, node, offset, bytes)
+        read_chunks(&self.db, node, offset, bytes, check)
     }
     fn barrier(&self) -> fs_core::Result<u64> {
         self.barrier().map_err(|error| match error {
@@ -792,20 +845,26 @@ fn now() -> Result<i64> {
         .map_err(|_| Error::Io.into())
 }
 fn insert_node(db: &Connection, kind: &str, mode: u32) -> Result<u64> {
-    sql(db.execute(
+    let mut insert = sql(db.prepare_cached(
         "INSERT INTO nodes(kind,mode,mtime_ns,ctime_ns,atime_ns) VALUES(?1,?2,?3,?3,?3)",
-        params![kind, mode, now()?],
     ))?;
+    sql(insert.execute(params![kind, mode, now()?]))?;
     db.last_insert_rowid()
         .try_into()
         .map_err(|_| Error::Io.into())
 }
 fn link(db: &Connection, target: &Target<'_>, id: u64) -> Result<()> {
-    sql(db.execute(
-        "INSERT INTO entries VALUES(?,?,?,?)",
-        params![target.parent.node.id, target.key, target.display, id],
+    insert_entry(db, target.parent.node.id, &target.key, target.display, id)
+}
+
+fn insert_entry(db: &Connection, parent: u64, key: &[u8], display: &[u8], id: u64) -> Result<()> {
+    let mut insert = sql(db.prepare_cached(
+        "INSERT INTO entries VALUES(?,?,?,?) ON CONFLICT(parent,name_key) DO NOTHING",
     ))?;
-    Ok(())
+    match sql(insert.execute(params![parent, key, display, id]))? {
+        1 => Ok(()),
+        _ => Err(EditError::Exists),
+    }
 }
 fn detach_node(db: &Connection, node: Stat, keep_open: bool) -> Result<()> {
     let id = node.node.id;
@@ -842,10 +901,10 @@ fn resize_node(db: &Connection, id: u64, size: u64) -> Result<()> {
     Ok(())
 }
 fn store_chunk(db: &Connection, id: u64, index: u64, data: &[u8]) -> Result<()> {
-    sql(db.execute(
+    let mut insert = sql(db.prepare_cached(
         "INSERT INTO chunks VALUES(?,?,?) ON CONFLICT(node,idx) DO UPDATE SET data=excluded.data",
-        params![id, index, data],
     ))?;
+    sql(insert.execute(params![id, index, data]))?;
     Ok(())
 }
 

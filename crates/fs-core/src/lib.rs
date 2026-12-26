@@ -33,6 +33,7 @@ pub enum Error {
     NotEmpty,
     NoAttribute,
     Range,
+    TimedOut,
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -96,6 +97,17 @@ pub trait Snapshot {
         self.list(parent, after, limit)
     }
     fn read_exact(&self, node: Node, offset: u64, bytes: &mut [u8]) -> Result<()>;
+    fn read_exact_checked(
+        &self,
+        node: Node,
+        offset: u64,
+        bytes: &mut [u8],
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        check()?;
+        self.read_exact(node, offset, bytes)?;
+        check()
+    }
     fn barrier(&self) -> Result<u64>;
 }
 
@@ -160,8 +172,20 @@ impl<S: Snapshot> Session<S> {
         Ok(stat)
     }
     pub fn lookup(&mut self, parent: Node, name: &[u8]) -> Result<Entry> {
+        self.lookup_checked(parent, name, &|| Ok(()))
+    }
+
+    pub fn lookup_checked(
+        &mut self,
+        parent: Node,
+        name: &[u8],
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Entry> {
+        check()?;
         self.directory(parent, 0o100)?;
         let entry = self.volume.lookup(parent, &name_key(name)?)?;
+        // Commit the reference only after the last interruptible step.
+        check()?;
         self.retain(entry.stat.node)?;
         Ok(entry)
     }
@@ -204,11 +228,25 @@ impl<S: Snapshot> Session<S> {
         limit: usize,
         retain: bool,
     ) -> Result<Vec<Entry>> {
+        self.list_linux_checked(parent, after, limit, retain, &|| Ok(()))
+    }
+
+    pub fn list_linux_checked(
+        &mut self,
+        parent: Node,
+        after: u64,
+        limit: usize,
+        retain: bool,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Vec<Entry>> {
+        check()?;
         self.directory(parent, 0o500)?;
         if after > i64::MAX as u64 || !(1..=PAGE).contains(&limit) {
             return Err(Error::Invalid);
         }
         let entries = self.volume.list_linux(parent, after, limit)?;
+        // A cancelled page has never transferred lookup references.
+        check()?;
         if retain {
             self.retain_entries(&entries)?;
         }
@@ -246,6 +284,17 @@ impl<S: Snapshot> Session<S> {
     }
 
     pub fn read(&self, node: Node, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        self.read_checked(node, offset, dst, &|| Ok(()))
+    }
+
+    pub fn read_checked(
+        &self,
+        node: Node,
+        offset: u64,
+        dst: &mut [u8],
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<usize> {
+        check()?;
         if dst.len() > MAX_IO || offset > (i64::MAX as u64) - dst.len() as u64 {
             return Err(Error::TooLarge);
         }
@@ -258,8 +307,10 @@ impl<S: Snapshot> Session<S> {
         }
         let n = stat.size.saturating_sub(offset).min(dst.len() as u64) as usize;
         if n > 0 {
-            self.volume.read_exact(node, offset, &mut dst[..n])?;
+            self.volume
+                .read_exact_checked(node, offset, &mut dst[..n], check)?;
         }
+        check()?;
         Ok(n)
     }
     pub fn barrier(&mut self) -> Result<u64> {

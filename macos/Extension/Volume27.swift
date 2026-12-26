@@ -6,10 +6,12 @@ final class Volume27: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler, FSV
 {
   let core: Core
   private let worker: Worker
+  private let reads: ReadAdmission
   private var active = false
-  init(_ core: Core, worker: Worker) {
+  init(_ core: Core, worker: Worker, reads: ReadAdmission = ReadAdmission()) {
     self.core = core
     self.worker = worker
+    self.reads = reads
     super.init(
       volumeID: FSVolume.Identifier(uuid: core.uuid), volumeName: FSFileName(string: "RustFSKit"))
   }
@@ -51,11 +53,16 @@ final class Volume27: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler, FSV
   }
 
   func activateVolume(options: FSTaskOptions) async throws -> FSActivateResult {
+    try await activateReference()
+  }
+
+  func activateReference() async throws -> FSActivateResult {
     try await worker.run {
       guard let root = self.core.items[1], let result = FSActivateResult(rootItem: root) else {
         throw POSIXError(.EIO)
       }
       self.active = true
+      self.reads.start()
       return result
     }
   }
@@ -66,12 +73,18 @@ final class Volume27: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler, FSV
     try await worker.run(control: true) { try self.core.sync() }
   }
   func unmount() async {
-    try? await worker.run(control: true) { self.active = false }
+    reads.stop()
+    try? await worker.run(control: true) {
+      self.active = false
+      try self.core.clearMountedItems()
+    }
   }
   func deactivateVolume(options: FSDeactivateOptions) async throws {
+    reads.stop()
     try await worker.run(control: true) {
-      try self.core.sync()
       self.active = false
+      try self.core.clearMountedItems()
+      try self.core.sync()
     }
   }
   private func authorized(_ item: FSItem, _ context: FSContext) throws -> Item {
@@ -85,22 +98,26 @@ final class Volume27: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler, FSV
     named name: FSFileName, in directory: FSItem, context: FSContext,
     replyHandler reply: @escaping @Sendable (FSLookupItemResult?, Error?) -> Void
   ) {
-    let accepted = worker.submit {
-      do {
-        let item = try self.core.lookup(self.authorized(directory, context), name.data)
+    reads.submit(on: worker) { request in
+      try self.core.lookupResult(self.authorized(directory, context), name.data, request: request) { item in
         guard
           let result = FSLookupItemResult(
             foundItem: item, itemName: item.entry.display,
             itemAttributes: item.entry.attributes(writable: self.core.writable))
         else { throw POSIXError(.EIO) }
-        reply(result, nil)
-      } catch { reply(nil, error) }
+        return result
+      }
+    } reply: { result in
+      switch result {
+      case .success(let value): reply(value, nil)
+      case .failure(let error): reply(nil, error)
+      }
     }
-    if !accepted { reply(nil, POSIXError(.EBUSY)) }
   }
 
   func reclaimItem(_ item: FSItem) async throws {
     try await worker.run(control: true) {
+      guard self.active else { return }  // Already released during unmount.
       let value = try self.core.item(item)
       var failure: Error?
       _ = item.tryReclaim {
@@ -112,9 +129,9 @@ final class Volume27: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler, FSV
   func attributes(
     _ desiredAttributes: FSItem.GetAttributesRequest, of item: FSItem, context: FSContext
   ) async throws -> FSGetAttributesResult {
-    try await worker.run {
+    try await reads.run(on: worker) { request in
       let value = try self.authorized(item, context)
-      try self.core.refresh(value)
+      try self.core.refresh(value, request: request)
       guard
         let result = FSGetAttributesResult(
           attributes: value.entry.attributes(writable: self.core.writable))
@@ -126,7 +143,7 @@ final class Volume27: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler, FSV
     _ directory: FSItem, startingAt cookie: FSDirectoryCookie, verifier: FSDirectoryVerifier,
     attributes: FSItem.GetAttributesRequest?, packer: FSDirectoryEntryPacker, context: FSContext
   ) async throws -> FSEnumerateDirectoryResult {
-    try await worker.run {
+    try await reads.run(on: worker) { request in
       let dir = try self.authorized(directory, context)
       try self.core.refresh(dir)
       guard dir.entry.type == .directory else { throw POSIXError(.ENOTDIR) }
@@ -143,6 +160,7 @@ final class Volume27: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler, FSV
       if attributes == nil {
         for (index, id) in [dir.key.id, dir.entry.parent].enumerated()
         where position <= UInt64(index) {
+          try request.check()
           if !packer.packEntry(
             name: FSFileName(string: index == 0 ? "." : ".."), itemType: .directory,
             itemID: fs_entry_v2.identifier(id), nextCookie: FSDirectoryCookie(UInt64(index + 1)),
@@ -152,7 +170,9 @@ final class Volume27: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler, FSV
           }
         }
       }
-      try self.core.list(dir, after: position <= 2 ? 0 : position - 1, verifier: version) { entry in
+      try self.core.list(
+        dir, after: position <= 2 ? 0 : position - 1, verifier: version, request: request
+      ) { entry in
         packer.packEntry(
           name: entry.display, itemType: entry.type,
           itemID: fs_entry_v2.identifier(entry.stat.node.id),
@@ -180,11 +200,11 @@ final class Volume27: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler, FSV
     async throws -> FSReadFileResult
   {
     guard length >= 0, length <= 32 << 20 else { throw POSIXError(.EINVAL) }
-    return try await worker.run(bytes: length) {
+    return try await reads.run(on: worker, bytes: length) { request in
       let file = try self.core.item(item)
       guard self.active, file.modes.contains(.read) else { throw POSIXError(.EACCES) }
       let n = try buffer.withUnsafeMutableBytes {
-        try self.core.read(file, offset: offset, length: length, into: $0)
+        try self.core.read(file, offset: offset, length: length, into: $0, request: request)
       }
       guard
         let result = FSReadFileResult(
@@ -344,18 +364,18 @@ extension Volume27: FSVolume.XattrHandler {
   func xattr(named name: FSFileName, of item: FSItem, context: FSContext) async throws
     -> FSGetXattrResult
   {
-    try await worker.run(bytes: Int(FS_XATTR_SIZE_LIMIT)) {
+    try await reads.run(on: worker, bytes: Int(FS_XATTR_SIZE_LIMIT)) { request in
       let file = try self.authorized(item, context)
-      let value = try self.core.getXattr(file, name: name.data)
+      let value = try self.core.getXattr(file, name: name.data, request: request)
       guard let result = FSGetXattrResult(xattrValue: value) else { throw POSIXError(.EIO) }
       return result
     }
   }
 
   func xattrs(of item: FSItem, context: FSContext) async throws -> FSListXattrsResult {
-    try await worker.run(bytes: Int(FS_XATTR_SIZE_LIMIT)) {
+    try await reads.run(on: worker, bytes: Int(FS_XATTR_SIZE_LIMIT)) { request in
       let file = try self.authorized(item, context)
-      let names = try self.core.listXattrs(file)
+      let names = try self.core.listXattrs(file, request: request)
       guard let result = FSListXattrsResult(xattrNames: names) else { throw POSIXError(.EIO) }
       return result
     }
